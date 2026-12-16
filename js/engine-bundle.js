@@ -4058,13 +4058,18 @@ function finishSegment(samples, startIdx) {
      it lie, and it is deliberately conservative: -80 dBFS, which digital silence and nothing else reaches. */
   if (samples && Number.isFinite(startIdx) && startIdx >= 0) {
     const raw = captureRange(startIdx, samples.length);
-    if (raw && raw.length) {
-      let rawPeak = 0;
-      for (let i = 0; i < raw.length; i++) { const a = raw[i] < 0 ? -raw[i] : raw[i]; if (a > rawPeak) rawPeak = a; }
-      if (rawPeak < 1e-4) {
-        if (HARNESS.livedump) liveSegRows.push({i: mySeg, len_s: Math.round(raw.length) / 16000, text: null, dropped: 'raw peak below -80 dBFS (silence)'});
-        return;
-      }
+    if (!raw || !raw.length || startIdx >= captureLen) {
+      /* The VAD can hand back a segment whose start lies past the audio that was actually captured
+         (measured 2026-12-17: start 17.126 s on a 16.34 s clip). There is no raw audio under it, so
+         nothing can be verified about it and it is exactly where an invented sentence came from. */
+      if (HARNESS.livedump) liveSegRows.push({i: mySeg, len_s: Math.round(samples.length) / 16000, text: null, dropped: 'segment start beyond captured audio'});
+      return;
+    }
+    let rawPeak = 0;
+    for (let i = 0; i < raw.length; i++) { const a = raw[i] < 0 ? -raw[i] : raw[i]; if (a > rawPeak) rawPeak = a; }
+    if (rawPeak < 1e-4) {
+      if (HARNESS.livedump) liveSegRows.push({i: mySeg, len_s: Math.round(raw.length) / 16000, text: null, dropped: 'raw peak below -80 dBFS (silence)'});
+      return;
     }
   }
   let pcm = samples;
