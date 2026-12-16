@@ -145,7 +145,7 @@ async function ensureAssets(model) {
   if (workerAssets) return workerAssets;
   if (self.__VANI_ASSETS) { workerAssets = self.__VANI_ASSETS; return workerAssets; }
   if (self.VANI_CFG) { await assetsReady; return workerAssets; }
-  const assets = await VaniAssets.ensureAssets(model, { shellAssets, lazySe: LAZY_SE });
+  const assets = await VaniAssets.ensureAssets(model, { shellAssets, lazySe: LAZY_SE, onProgress: renderDownloadProgress });
   shellAssets = Object.fromEntries(Object.entries(assets).filter(([k]) => !k.startsWith('model/')));
   return assets;
 }
@@ -198,6 +198,25 @@ function ensureWorker() {
   throw new Error('engine bundle not loaded (js/engine-bundle.js missing or blocked)');
 }
 
+/* Real byte progress while the engine files and the weights download.
+   Measured 2026-12-16 on a cold first visit: 176 s behind a single unchanging line
+   ("Preparing engine…") while about 51 MB came down a slow link. Nothing was broken and nothing
+   looked alive. This shows the megabytes that actually arrived, so the screen moves even though the
+   wait does not shrink. Throttled so the DOM work never competes with the download it describes. */
+let dlLastPaint = 0;
+function renderDownloadProgress(p) {
+  if (!els.dlText || !els.dlFill || !els.dlProgress) return;
+  const now = (self.performance || Date).now();
+  if (now - dlLastPaint < 120) return;
+  dlLastPaint = now;
+  els.dlProgress.classList.remove('hidden');
+  els.dlFill.classList.add('counting');
+  els.dlFill.style.width = '100%';
+  const mb = (p.received / 1048576).toFixed(1);
+  const what = p.stage === 'model' ? 'speech model' : 'engine files';
+  els.dlText.textContent = `Downloading ${what} — ${mb} MB received, ${p.filesDone} ${p.filesDone === 1 ? 'file' : 'files'} done. One-time download, stays on this device.`;
+}
+
 function wireWorkerMessages() {
   worker.onmessage = (ev) => {
     const m = ev.data;
@@ -224,6 +243,7 @@ function wireWorkerMessages() {
         engineReady = true;
         latency.openToReadyMs = Math.round(performance.now()); latencyPersist();
         els.dlText.textContent = 'Model ready.';
+        els.dlFill.classList.remove('counting');
         readyHideTimer = setTimeout(() => els.dlProgress.classList.add('hidden'), 600);
         els.setup.classList.add('hidden');
         els.editorWrap.classList.remove('hidden');
@@ -540,6 +560,7 @@ function showStartFailure(message) {
   engineReady = false;
   els.setup.classList.remove('hidden');
   els.dlProgress.classList.remove('hidden');
+  els.dlFill.classList.remove('counting');
   els.dlFill.style.width = '0%';
   els.dlText.textContent = 'Engine failed to start: ' + message +
     ' Tap Fast or Accurate again to retry.';

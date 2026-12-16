@@ -70,6 +70,17 @@ main { flex: 1; overflow-y: auto; padding: 0 20px calc(90px + env(safe-area-inse
 .dlprogress { margin: 14px 0; }
 .dlbar { height: 4px; background: var(--paper-2); border-radius: 2px; overflow: hidden; }
 .dlfill { height: 100%; width: 0%; background: var(--rust); transition: width .2s; }
+/* Byte progress while the engine downloads: a moving stripe over the fill, because the page knows
+   how many bytes arrived but not how many are coming, and a bar that claims a percentage it cannot
+   know is the kind of number this product does not print. */
+.dlfill.counting {
+  width: 100%;
+  opacity: .75;
+  background-image: repeating-linear-gradient(90deg, rgba(255,255,255,.45) 0 10px, rgba(255,255,255,0) 10px 20px);
+  background-size: 20px 100%;
+  animation: dlmove .7s linear infinite;
+}
+@keyframes dlmove { from { background-position: 0 0; } to { background-position: 20px 0; } }
 .dltext { font-size: 0.8rem; color: var(--ink-soft); margin-top: 6px; }
 
 .editor-wrap { margin-top: 6px; }
