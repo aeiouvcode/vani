@@ -3030,7 +3030,13 @@ const HARNESS = (() => {
     bench: num('bench', 0),
     tailgate: num('tailgate', 0),
     overlap: num('overlap', 0),
-    vadnorm: num('vadnorm', 1),
+    /* DEFAULT OFF (2026-12-17). The normalisation improves the loud-passage clip (219 -> 251 chars, the
+       fourth sentence's ending restored) but it INTRODUCES an invented sentence for six seconds of
+       digital silence after a loud passage: with it off the same clip returns both sentences and
+       nothing else (105 chars), with it on it appends "He made your religion and will." (137 chars),
+       twice, on the same build. Inventing speech is worse than losing it, so the lever stays available
+       and off until the silence case is closed. */
+    vadnorm: num('vadnorm', 0),
     /* SHIPPED: a final chunk shorter than 1.7 s is not decoded (2026-12-16). Measured three ways:
        60 real clips 15.3% -> 14.1% with 10 clips better and 0 worse; the constructed negative fixture
        (a genuine 1.52 s "were hurt" that the engine turned into "Now let them have hope") stops
