@@ -3713,9 +3713,13 @@ function liveFeed(chunk) {
        list. 2026-12-16: on a clip with a loud passage the VAD emitted nothing for 9.3 s afterwards. */
     try {
       const tr = (self.__VANI_VAD || (self.__VANI_VAD = []));
+      self.__VANI_VADN = (self.__VANI_VADN || 0) + 1;
       if (tr.length < 8000) {
         let pk = 0; for (let i = 0; i < win.length; i++) { const a = win[i] < 0 ? -win[i] : win[i]; if (a > pk) pk = a; }
-        tr.push([Math.round(captureLen / 160), detected ? 1 : 0, Math.round(pk * 100) / 100]);
+        /* Index, not captureLen: captureLen resets inside a take, which collapsed 766 windows into the
+           first three seconds and made a real series look like three seconds of data. Each window is
+           32 ms, so time = index * 32 ms and the axis cannot lie. */
+        tr.push([self.__VANI_VADN, detected ? 1 : 0, Math.round(pk * 100) / 100]);
       }
     } catch (e) {}
     if (detected) {
