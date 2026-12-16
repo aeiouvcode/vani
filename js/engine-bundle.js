@@ -4051,6 +4051,22 @@ function finishSegment(samples, startIdx) {
     if (HARNESS.livedump) liveSegRows.push({i: mySeg, len_s: samples ? Math.round(samples.length) / 16000 : 0, text: null, dropped: 'shorter than 0.2 s'});
     return;
   }
+  /* A segment whose RAW audio is digital silence cannot be speech, whatever the VAD's normalised view
+     said. Measured 2026-12-17: with the VAD input normalised, a clip of a loud passage followed by 6 s of
+     digital silence returned an invented sentence for the silence (137 chars against 105 with the
+     normalisation off, same build). The guard reads the untouched capture, so no gain upstream can make
+     it lie, and it is deliberately conservative: -80 dBFS, which digital silence and nothing else reaches. */
+  if (samples && Number.isFinite(startIdx) && startIdx >= 0) {
+    const raw = captureRange(startIdx, samples.length);
+    if (raw && raw.length) {
+      let rawPeak = 0;
+      for (let i = 0; i < raw.length; i++) { const a = raw[i] < 0 ? -raw[i] : raw[i]; if (a > rawPeak) rawPeak = a; }
+      if (rawPeak < 1e-4) {
+        if (HARNESS.livedump) liveSegRows.push({i: mySeg, len_s: Math.round(raw.length) / 16000, text: null, dropped: 'raw peak below -80 dBFS (silence)'});
+        return;
+      }
+    }
+  }
   let pcm = samples;
   if (PREROLL_SAMPLES > 0 && Number.isFinite(startIdx) && startIdx > 0) {
     let want = Math.min(PREROLL_SAMPLES, Math.floor(startIdx));
