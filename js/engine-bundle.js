@@ -3030,6 +3030,7 @@ const HARNESS = (() => {
     bench: num('bench', 0),
     tailgate: num('tailgate', 0),
     overlap: num('overlap', 0),
+    vadnorm: num('vadnorm', 1),
     /* SHIPPED: a final chunk shorter than 1.7 s is not decoded (2026-12-16). Measured three ways:
        60 real clips 15.3% -> 14.1% with 10 clips better and 0 worse; the constructed negative fixture
        (a genuine 1.52 s "were hurt" that the engine turned into "Now let them have hope") stops
@@ -3716,7 +3717,7 @@ function liveFeed(chunk) {
     let pkWin = 0;
     for (let i = 0; i < win.length; i++) { const a = win[i] < 0 ? -win[i] : win[i]; if (a > pkWin) pkWin = a; }
     liveVadPeak = Math.max(pkWin, liveVadPeak * 0.99);
-    const vg = Math.max(0.05, Math.min(8, 0.1 / Math.max(liveVadPeak, 1e-4)));
+    const vg = HARNESS.vadnorm ? Math.max(0.05, Math.min(8, 0.1 / Math.max(liveVadPeak, 1e-4))) : 1;
     if (Math.abs(vg - 1) > 0.02) {
       const scaled = new Float32Array(win.length);
       for (let i = 0; i < win.length; i++) scaled[i] = win[i] * vg;
