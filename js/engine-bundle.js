@@ -4304,7 +4304,10 @@ const __handler = async (ev) => {
           for (let i = 0; i < src.length; i++) pcm[i] = Math.max(-1, Math.min(1, src[i] * gg));
           WORK.streamGainUsed = Math.round(gg * 100) / 100;
           if (!WORK.streamGainTrace) WORK.streamGainTrace = [];
-          if (WORK.streamGainTrace.length < 3) WORK.streamGainTrace.push(Math.round(gg * 100) / 100);
+          /* Full series, not the first three: a trace that keeps three values cannot show a cliff and a
+             six-second ramp, and that is exactly the shape the level-jump defect has (2026-12-16). */
+          if (WORK.streamGainTrace.length < 5000) WORK.streamGainTrace.push(Math.round(gg * 100) / 100);
+          try { self.__VANI_GAIN = WORK.streamGainTrace; self.__VANI_PEAK = Math.round(WORK.streamPeak * 1e5) / 1e5; } catch (e) {}
           captureChunks.push(pcm); captureLen += pcm.length;
           const t0 = performance.now();
           liveStream.acceptWaveform(16000, pcm);
