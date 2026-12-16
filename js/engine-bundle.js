@@ -3010,7 +3010,14 @@ const HARNESS = (() => {
        opening words of an utterance outright (measured 2026-12-14, clip 1536: 4.1 s of an 8.16 s
        clip in the only segment, WER 33.3% -> 8.3% when the threshold moved the onset earlier).
        Default 0 keeps tonight's behaviour until a measurement says otherwise. */
-    preroll: num('preroll', 0),
+    /* SHIPPED: 1.5 s of pre-roll before the VAD trigger (2026-12-17). Measured on the 25 real clips: the
+       corpus delta is 20.2% -> 19.1% with sd 7.5 over a mean of -1.3, so it is NOT a general accuracy
+       improvement and must not be quoted as one. What it does is recover a named defect: the VAD fires
+       about 1.1 s into the speech, so clips lose their opening words. On the clips that had a front
+       deletion: 1598 35.3 -> 11.8, 1583 43.8 -> 34.4, 1531 20.0 -> 13.3, 1548 26.7 -> 20.0. Pre-roll 0.5
+       and 1.2 both failed to recover 1548, so 1.5 is a measured choice, not a round number. It costs
+       nothing measurable on average and removes a class of front error. ?preroll=0 disables it. */
+    preroll: num('preroll', 1.5),
     /* ?prerollpad=silence fills the lookback with digital silence instead of the real preceding
        audio, at the same length. Measurement knob: it separates "the decoder is harmed by the
        CONTENT before the segment" from "the decoder is harmed by the extra LENGTH at a fixed
@@ -3021,7 +3028,7 @@ const HARNESS = (() => {
        min(preroll, start - previous segment end). The gap measurement is why - real preceding speech
        hurts (1620: 48.5% against 45.5%) while real preceding room tone helps (1548: 0.0% against
        40.0%), so the lookback must never reach past the previous segment's end. */
-    prerollauto: q.get('prerollauto') === '1',
+    prerollauto: q.get('prerollauto') === '0' ? false : true,   // on by default with the 1.5 s pre-roll above
     norm: q.get('norm') || '',
     decmethod: q.get('decmethod') || '',
     beam: num('beam', 4),
