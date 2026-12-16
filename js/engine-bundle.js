@@ -3708,6 +3708,16 @@ function liveFeed(chunk) {
     livePendingLen = rest.length;
     vad.acceptWaveform(win);
     const detected = vad.isDetected();
+    /* Measurement only: the VAD's own decision and the window's peak, per 32 ms window, so a segmenter
+       that goes deaf after a loud passage can be seen doing it instead of inferred from the segment
+       list. 2026-12-16: on a clip with a loud passage the VAD emitted nothing for 9.3 s afterwards. */
+    try {
+      const tr = (self.__VANI_VAD || (self.__VANI_VAD = []));
+      if (tr.length < 8000) {
+        let pk = 0; for (let i = 0; i < win.length; i++) { const a = win[i] < 0 ? -win[i] : win[i]; if (a > pk) pk = a; }
+        tr.push([Math.round(captureLen / 160), detected ? 1 : 0, Math.round(pk * 100) / 100]);
+      }
+    } catch (e) {}
     if (detected) {
       if (!inSpeech) { inSpeech = true; speechLen = 0; lastPartialAt = 0; lastPartialLen = 0; }
       speechPush(win);
