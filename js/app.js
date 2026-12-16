@@ -625,8 +625,18 @@ async function startCapture() {
   if (worker) worker.postMessage({ type: 'live-intent' }); // hold the denoiser warm-up during audio setup
   // getUserMedia must be reached directly from the press gesture - no awaits first.
   // Plain audio:true first: some Androids reject channelCount/noise-suppression picks.
+  /* ?micraw=1 asks for the microphone with the browser's voice processing OFF. The default call below is
+     `{audio: true}`, and the WebRTC defaults for that are echoCancellation, noiseSuppression and
+     autoGainControl all ON - so the live path feeds the ASR audio that has been levelled, gated and
+     spectrally reshaped, while the file path decodes the file untouched. Measured 2026-12-17: halving a
+     clip's amplitude changed the captured level by 1.5 dB instead of 6 (AGC), the captured segment sat at
+     full scale with samples clipped, and its correlation with the source was 0.35. Flagged rather than
+     shipped so the same build measures both. */
+  const micRaw = /[?&]micraw=1/.test(location.search);
   try {
-    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: micRaw
+      ? { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+      : true });
   } catch (e1) {
     try {
       mediaStream = await navigator.mediaDevices.getUserMedia({
