@@ -690,7 +690,26 @@ function createOnlineRecognizer(Module, myConfig) {
     ruleFars: '',
   };
   if (myConfig) {
-    recognizerConfig = myConfig;
+    /* Merge the caller's fields over the defaults. This used to be
+       `recognizerConfig = myConfig`, which replaced the whole object and silently zeroed
+       enableEndpoint, the endpoint rules, maxActivePaths and hotwords for every caller that
+       passed a partial config. */
+    const mc = myConfig.modelConfig || {};
+    recognizerConfig = {
+      ...recognizerConfig,
+      ...myConfig,
+      featConfig: {...featureConfig, ...(myConfig.featConfig || {})},
+      modelConfig: {
+        ...onlineModelConfig,
+        ...mc,
+        transducer: {...onlineTransducerModelConfig, ...(mc.transducer || {})},
+        paraformer: {...onlineParaformerModelConfig, ...(mc.paraformer || {})},
+        zipformer2Ctc: {...onlineZipformer2CtcModelConfig, ...(mc.zipformer2Ctc || {})},
+        nemoCtc: {...onlineNemoCtcModelConfig, ...(mc.nemoCtc || {})},
+        toneCtc: {...onlineToneCtcModelConfig, ...(mc.toneCtc || {})},
+      },
+      ctcFstDecoderConfig: {...recognizerConfig.ctcFstDecoderConfig, ...(myConfig.ctcFstDecoderConfig || {})},
+    };
   }
 
   return new OnlineRecognizer(recognizerConfig, Module);
@@ -2744,10 +2763,13 @@ async function idbPut(key, buf) {
     } catch (e) { noteStorageDegraded('model cache write failed — the big model will re-download next launch', e); res(); }
   });
 }
-async function download(url, onPct) {
+async function download(url, onPct, expectedBytes) {
   const resp = await __origFetch(url);
   if (!resp.ok) throw new Error('download failed (' + resp.status + ')');
-  const total = +resp.headers.get('content-length') || 0;
+  const enc = (resp.headers.get('content-encoding') || 'identity').toLowerCase();
+  /* a compressed body makes content-length the wrong denominator: prefer the size we
+     already know, and go indeterminate rather than show a bar that lies */
+  const total = expectedBytes || (enc === 'identity' ? (+resp.headers.get('content-length') || 0) : 0);
   const reader = resp.body.getReader();
   let buf = total ? new Uint8Array(total) : null;
   const chunks = buf ? null : []; let got = 0;
@@ -2759,7 +2781,7 @@ async function download(url, onPct) {
       buf.set(value, got);
     } else chunks.push(value);
     got += value.length;
-    if (total) onPct(got / total);
+    onPct(total ? Math.min(got / total, 1) : null, got);
   }
   if (buf) return buf.buffer.slice(0, got);
   const out = new Uint8Array(got); let off = 0;
@@ -2774,9 +2796,294 @@ let vad = null, denoiser = null;
 /* Both recognizers may stay resident: the draft model decodes interactively
    while the accurate model verifies finals in the background (refine). */
 const recognizers = { tiny: null, base: null };
+let streamRec = null;
+/* Two-model split, branch only: ?liveengine=stream routes the app's own live path
+   through the online recogniser instead of re-decoding an offline model's growing
+   buffer. Absent = today's behaviour. */
+const LIVE_ENGINE = (() => {
+  try { return new URLSearchParams((self.location && self.location.search) || '').get('liveengine') || ''; } catch (e) { return ''; }
+})();
+let liveOnline = null, liveStream = null;
+const epNum = (k, d) => { try { const v = Number(new URLSearchParams((self.location && self.location.search) || '').get(k)); return Number.isFinite(v) && v > 0 ? v : d; } catch (e) { return d; } };
+/* Model fetch, branch only. Every byte is verified against the manifest's sha256 before
+   it is written anywhere, because a model asset that arrives wrong once would otherwise be
+   wrong forever on that device. Failures throw and surface through the caller's error path:
+   the setup panel stays up with a retry, never a silent empty app.
+   ?modelbase=<url> points the fetch at another origin for testing. */
+/* ?modelmanifest=<url> points the loader at another manifest, for measuring a different model
+   through the same path. Absent means the shipped manifest. */
+const MODEL_MANIFEST_URL = (() => {
+  try { return new URLSearchParams((self.location && self.location.search) || '').get('modelmanifest') || '/models/stream-zipformer-en-20m-int8.json'; } catch (e) { return '/models/stream-zipformer-en-20m-int8.json'; }
+})();
+const MODEL_BASE_OVERRIDE = (() => {
+  try { return new URLSearchParams((self.location && self.location.search) || '').get('modelbase') || ''; } catch (e) { return ''; }
+})();
+let modelManifest = null;
+async function loadModelManifest() {
+  if (modelManifest) return modelManifest;
+  const r = await fetch(MODEL_MANIFEST_URL, {cache: 'no-store'});
+  if (!r.ok) throw new Error('model manifest unavailable: HTTP ' + r.status);
+  modelManifest = await r.json();
+  return modelManifest;
+}
+function toHex(buf) {
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+async function sha256Hex(bytes) {
+  const d = await crypto.subtle.digest('SHA-256', bytes);
+  return toHex(d);
+}
+async function fetchVerifiedModelFile(manifest, file) {
+  const key = 'stream/' + file.name;
+  const cached = await idbGet(key).catch(() => null);
+  if (cached) {
+    const got = await sha256Hex(cached);
+    if (got === file.sha256) return new Uint8Array(cached);
+    /* a cached asset that does not verify is dropped, not used */
+    await idbPut(key, new Uint8Array(0)).catch(() => {});
+  }
+  const base = MODEL_BASE_OVERRIDE || manifest.base_url;
+  const url = base.replace(/\/?$/, '/') + file.name;
+  post('model-progress', {modelId: 'stream', file: file.name, pct: 0});
+  const r = await fetch(url);
+  if (!r.ok) throw new Error('model file ' + file.name + ' failed: HTTP ' + r.status);
+  /* Pages gzips the .onnx, so content-length is the compressed size (37.7 MB for a
+     42.8 MB file) and a bar dividing decoded bytes by it stalls near 88%. The manifest's
+     byte count is the real size; content-length is only a fallback when it is absent. */
+  const total = file.bytes || Number(r.headers.get('content-length')) || 0;
+  const reader = r.body && r.body.getReader ? r.body.getReader() : null;
+  let bytes;
+  if (reader) {
+    const chunks = []; let got = 0, lastPct = -1;
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      chunks.push(value); got += value.length;
+      const pct = total ? Math.min(0.999, got / total) : 0;
+      if (Math.round(pct * 100) !== lastPct) { lastPct = Math.round(pct * 100); post('model-progress', {modelId: 'stream', file: file.name, pct}); }
+    }
+    bytes = new Uint8Array(got);
+    let off = 0;
+    for (const c of chunks) { bytes.set(c, off); off += c.length; }
+  } else {
+    bytes = new Uint8Array(await r.arrayBuffer());
+  }
+  if (bytes.length !== file.bytes) throw new Error('model file ' + file.name + ' is ' + bytes.length + ' bytes, expected ' + file.bytes + ' - refusing it');
+  const got = await sha256Hex(bytes);
+  if (got !== file.sha256) throw new Error('model file ' + file.name + ' failed its checksum (' + got.slice(0, 12) + '... expected ' + file.sha256.slice(0, 12) + '...) - refusing it');
+  await idbPut(key, bytes);
+  post('model-progress', {modelId: 'stream', file: file.name, pct: 1});
+  return bytes;
+}
+async function ensureLiveOnline() {
+  if (liveOnline) return liveOnline;
+  if (!asrModule) asrModule = await loadWasmModule('asr');
+  const dir = '/mdl-stream';
+  if (!asrModule.FS.analyzePath(dir).exists) asrModule.FS.mkdir(dir);
+  const manifest = await loadModelManifest();
+  for (const f of manifest.files) {
+    if (asrModule.FS.analyzePath(dir + '/' + f.name).exists) continue;
+    const bytes = await fetchVerifiedModelFile(manifest, f);
+    fsWrite(asrModule, dir + '/' + f.name, bytes);
+  }
+  liveOnline = self.VaniAsrGlue.createOnlineRecognizer(asrModule, {
+    featConfig: { sampleRate: 16000, featureDim: 80 },
+    modelConfig: {
+      transducer: { encoder: dir + '/encoder.onnx', decoder: dir + '/decoder.onnx', joiner: dir + '/joiner.onnx' },
+      tokens: dir + '/tokens.txt', numThreads: 1, provider: 'cpu', debug: 0,
+    },
+    decodingMethod: HARNESS.decoding,
+    maxActivePaths: HARNESS.maxpaths,
+    /* endpointing has to be asked for: without it the recogniser never closes a segment
+       and the live path produces one final at stop, which is not a live transcript.
+       Measurement knobs, same shape as the others: absent means shipped behaviour. A final is
+       only emitted when a segment closes, so these three numbers decide how often a person
+       actually sees finished text, whatever the decode costs. Measured 2026-12-13: rule1 at
+       2.4 s never fires on speech whose pauses are 1.5 s, so every segment runs to the rule3 cap
+       and a final arrives every ~20 s. */
+    enableEndpoint: 1,
+    rule1MinTrailingSilence: epNum('ep1', 2.4),
+    rule2MinTrailingSilence: epNum('ep2', 1.2),
+    rule3MinUtteranceLength: epNum('ep3', 20),
+  });
+  /* Stamp what the recogniser was actually built with: a request string is not the configuration. */
+  post('decode-config', {decoding: HARNESS.decoding, maxpaths: HARNESS.maxpaths});
+  return liveOnline;
+}
 let currentModel = null;
 let useDenoise = false;
 const VAD_WIN = 512;
+/* ---- measurement knobs (bench branch only; no query string = shipped behaviour) ---- */
+const HARNESS = (() => {
+  let q; try { q = new URLSearchParams((self.location && self.location.search) || ''); } catch (e) { q = new URLSearchParams(''); }
+  const num = (k, d) => { const v = parseFloat(q.get(k)); return Number.isFinite(v) ? v : d; };
+  return {
+    vadthr: num('vadthr', 0.5),
+    /* -100 dBFS: the guard no longer rejects audio on level. Measured 2026-12-14: at -50 dBFS it
+       rejected 45-55% of real speech frames, while true silence produces NOTHING from the
+       recogniser even with the guard bypassed entirely, and room tone at -66.8 dBFS produces one
+       or two invented words. So the guard was refusing half the input to suppress a two-word
+       hallucination on a case it was not designed for. Energy cannot answer "is this speech?" -
+       quiet speech and room tone occupy the same range - so the replacement must come from
+       elsewhere: the decoder's no-speech signal, or the tokens-per-second of the final. */
+    rmsguard: num('rmsguard', 0.00001),
+    noguard: num('noguard', 0),
+    partialgrowth: num('partialgrowth', 1.0),
+    /* Ceiling for ONE decode call, in seconds; 0 disables the bound (the pre-2026-12-14 behaviour).
+       Measured 2026-12-14 on clip 1583: 9.25 s of the same audio decodes to 136 correct characters
+       and 9.3 s returns nothing plus an uncaught C++ exception (___cxa_throw), so the recogniser has
+       a hard input ceiling between 148000 and 148800 samples. The bound is 9 s, NOT the 8 s the
+       live-stop fallback uses: measured 2026-12-14 on the 20-clip set, a bound of 8 s splits the
+       8.05-8.53 s segments of four clips that decode fine whole and costs real words - 1559 18.8 ->
+       43.8, 1549 15.0 -> 60.0, 1605 42.3 -> 57.7, 1620 45.5 -> 60.6 - while 9 s leaves every one of
+       them whole and still splits 1583's 12.21 s segment (90.6 -> 12.5). Chunk as large as is safe;
+       the fallback's 8 s was only ever exercised on sessions that had already failed entirely. The bound
+       is 9.2 s and not 9: over all 120 clips a 9 s bound also splits clip 1626's 9.142 s segment and
+       takes it from 60.6% to 87.9% - the same over-splitting cost, one notch up. 9.2 s leaves 800
+       samples under the last length measured to decode (148000) and 1600 under the first measured
+       to fail (148800), and the boundary was identical on seven clips, so it behaves as a sample
+       count rather than a property of the audio. */
+    segdecodemax: num('segdecodemax', 9.2),
+    /* Decoding lever (2026-12-16). The binding takes a decodingMethod and maxActivePaths; the app
+       hardcoded greedy_search. Absent means shipped behaviour. Only these two values are honoured,
+       so a typo cannot silently change the decode. */
+    decoding: (q.get('decoding') === 'modified_beam_search' ? 'modified_beam_search' : 'greedy_search'),
+    maxpaths: num('maxpaths', 4),
+    /* Measurement knob for the preview path: the streaming recogniser is fed raw chunks with no
+       gain, and a quiet clip produces nothing (2026-12-16). Absent means shipped behaviour. */
+    /* 1 = reset the per-stream state at live-start (shipped). 0 reproduces the pre-96e8ba2 bug for
+       a with/without measurement of the leak. */
+    streamreset: num('streamreset', 1),
+    /* Ceiling on the make-up gain. On this corpus the clamp, not the target, is what decides the
+       audio for most clips (17 of 25 asked for 100x or more). */
+    /* Third net: acoustic stability. One extra decode per DIGIT-CARRYING segment only. Measured
+       2026-12-15 over 30 spoken numbers with a pre-registered falsifier (reject if >20% of
+       as-is-correct clips change digits): 1 of 22 correct changed, 6 of 8 wrong changed, and it
+       fires on the SINGLE recited case the digit-rate net cannot see. Trim only - the noise arm
+       (3 of 8) was dropped from the guard because trim carries the signal, and because a -66 dBFS
+       floor is digital silence, not a perturbation any real recording resembles. */
+    /* OFF by default: measured on the LIVE path it flags 16 of 30 clips, half of them correct,
+       against 1 of 22 on the file path it was calibrated on. File-path calibration does not
+       transfer to live segments - the same thing happened to the digit-rate net. Turn it on with
+       ?stability=1 only after it has been calibrated on live segments. */
+    stability: num('stability', 0),
+    /* Live-matched perturbation: the live path's boundary is already the VAD's decision, so a fixed
+       trim measures boundary sensitivity. 'shift' re-decodes the same LENGTH of audio starting
+       stabshift ms later, using the captured session audio, which moves the boundary instead of
+       shortening the segment. */
+    stabshift: num('stabshift', 20),
+    /* HARD LOCALE SWITCH, not a default. The format rules are Indian; in another locale they would
+       reject correct numbers, and a format net in the wrong locale is worse than no net because it
+       fails loudly on valid input. Empty means OFF. Measured on an adversarial valid set 2026-12-15:
+       it flags 3 of 6 correct numbers that sit outside the standard shapes (toll-free 1800,
+       mobile + extension, international 00 prefix), so it is a marker and never a reject. */
+    formatloc: (() => { try { return new URLSearchParams((self.location && self.location.search) || '').get('formatloc') || ''; } catch (e) { return ''; } })(),
+    qualitycheck: num('qualitycheck', 0),
+    trimtail: num('trimtail', 0),
+    segpad: num('segpad', 0),
+    segdither: num('segdither', 0),
+    eplog: num('eplog', 0),
+    looprecov: (() => { try { return new URLSearchParams((self.location && self.location.search) || '').get('looprecov') || 'auto'; } catch (e) { return 'halves'; } })(),   // halves | prefix
+    looprecovcut: num('looprecovcut', 0.95),  // fraction of the segment kept by the prefix recovery                 // 1 = report whether the recogniser says the stream ended (endpoint) after each decode         // seconds of noise-floor-matched dither appended instead of zeros               // seconds of silence appended to a segment before decode
+    segnorm: num('segnorm', 0),             // >0 = scale each segment so its peak reaches this dBFS           // 1 = trim trailing near-silence from a segment before decoding   // 1 = re-decode each final in halves and report agreement   // seconds of new audio required before a partial re-decode        // 1 = disable the fallback guard entirely (measurement only)
+    fallbackchunk: num('fallbackchunk', 8),   // seconds per chunk in the live-stop fallback decode
+    /* Dec 12: padding is the default on the file path. Measured on 60 clean FLEURS clips:
+       no pad 28.54%, pad 0.6/0.4 23.74%. The 0 dB babble set pays 11 points for it
+       (133.99 -> 145.16) but is unusable at any setting (134% WER), so that penalty buys
+       nothing worth protecting. An outcome gate (?padgate=cmp, decode twice and compare)
+       was built and measured at 25.66% clean / 144.41% babble - it spends 1.9 points of
+       clean accuracy to gain 0.75 on a broken case, so it stays behind the flag, not on. */
+    padpre: num('padpre', 0.6),
+    padpost: num('padpost', 0.4),
+    padgate: q.get('padgate') || '',
+    flatthr: num('flatthr', 0.30),
+    ctxratio: num('ctxratio', 0.25),
+    dropnoise: q.get('dropnoise') === '1',
+    dumpsegs: q.get('dumpsegs') === '1',
+    /* ?livedump=1 lists every live segment - including ones that produce no text - with its
+       length and what it decoded to. Measurement knob, not a product setting: it exists because
+       the live path lost six words on a clean 8 s clip and the segment table is what says whether
+       they were never in a segment or were in one that was dropped. */
+    livedump: q.get('livedump') === '1',
+    /* Pre-roll for the live path, in seconds. The file path has padded 0.6 s before a segment since
+       the padding work; the live path had nothing, so a VAD onset that fires late deleted the
+       opening words of an utterance outright (measured 2026-12-14, clip 1536: 4.1 s of an 8.16 s
+       clip in the only segment, WER 33.3% -> 8.3% when the threshold moved the onset earlier).
+       Default 0 keeps tonight's behaviour until a measurement says otherwise. */
+    preroll: num('preroll', 0),
+    /* ?prerollpad=silence fills the lookback with digital silence instead of the real preceding
+       audio, at the same length. Measurement knob: it separates "the decoder is harmed by the
+       CONTENT before the segment" from "the decoder is harmed by the extra LENGTH at a fixed
+       segment". The geometry already proves the VAD does not move with the lookback, so a
+       difference between the two arms is content and nothing else. */
+    prerollpad: q.get('prerollpad') || 'speech',
+    /* ?prerollauto=1 bounds the lookback by the silence actually available before the segment:
+       min(preroll, start - previous segment end). The gap measurement is why - real preceding speech
+       hurts (1620: 48.5% against 45.5%) while real preceding room tone helps (1548: 0.0% against
+       40.0%), so the lookback must never reach past the previous segment's end. */
+    prerollauto: q.get('prerollauto') === '1',
+    norm: q.get('norm') || '',
+    decmethod: q.get('decmethod') || '',
+    beam: num('beam', 4),
+    maxseg: num('maxseg', 8),
+    annotstrip: num('annotstrip', 0),
+    bench: num('bench', 0),
+    tailgate: num('tailgate', 0),
+    overlap: num('overlap', 0),
+    /* SHIPPED: a final chunk shorter than 1.7 s is not decoded (2026-12-16). Measured three ways:
+       60 real clips 15.3% -> 14.1% with 10 clips better and 0 worse; the constructed negative fixture
+       (a genuine 1.52 s "were hurt" that the engine turned into "Now let them have hope") stops
+       fabricating, 41.2% -> 23.5%; and constructed band fixtures show genuine 1.85-2.05 s final
+       utterances survive at 1.7 while a 2.0 s threshold deletes them and costs 15-20 points. 1.7 is
+       the tightest value that covers every measured fabricating tail. ?finaldrop=0 disables it. */
+    finaldrop: num('finaldrop', 1.7),
+    snrthr: num('snrthr', 12),
+    wholeclip: q.get('wholeclip') === '1',
+    filewhole: q.get('wholeclip') !== '0',
+    loops: num('loops', 0),
+  };
+})();
+function fft512(re, im) {
+  const N = re.length;
+  for (let i = 1, j = 0; i < N; i++) {
+    let bit = N >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; }
+  }
+  for (let len = 2; len <= N; len <<= 1) {
+    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang);
+    for (let i = 0; i < N; i += len) {
+      let cr = 1, ci = 0;
+      for (let k = 0; k < len / 2; k++) {
+        const ur = re[i + k], ui = im[i + k];
+        const vr = re[i + k + len / 2] * cr - im[i + k + len / 2] * ci;
+        const vi = re[i + k + len / 2] * ci + im[i + k + len / 2] * cr;
+        re[i + k] = ur + vr; im[i + k] = ui + vi;
+        re[i + k + len / 2] = ur - vr; im[i + k + len / 2] = ui - vi;
+        const ncr = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = ncr;
+      }
+    }
+  }
+}
+/* Spectral flatness (Wiener entropy) on 512-sample Hann frames: 0 = tonal, 1 = white.
+   Babble sits high and steady; a single voice is harmonic and low. */
+function segFeatures(x) {
+  if (!x || !x.length) return {rms: 0, flat: 0};
+  let s = 0;
+  for (let i = 0; i < x.length; i++) s += x[i] * x[i];
+  const rms = Math.sqrt(s / x.length);
+  const N = 512, re = new Float64Array(N), im = new Float64Array(N), flats = [];
+  for (let off = 0; off + N <= x.length; off += N) {
+    for (let i = 0; i < N; i++) { re[i] = x[off + i] * (0.5 - 0.5 * Math.cos(2 * Math.PI * i / (N - 1))); im[i] = 0; }
+    fft512(re, im);
+    let logsum = 0, sum = 0;
+    for (let k = 1; k < N / 2; k++) { const p = re[k] * re[k] + im[k] * im[k] + 1e-12; logsum += Math.log(p); sum += p; }
+    flats.push(Math.exp(logsum / (N / 2 - 1)) / (sum / (N / 2 - 1)));
+  }
+  flats.sort((a, b) => a - b);
+  return {rms, flat: flats.length ? flats[Math.floor(flats.length / 2)] : 0};
+}
 
 function post(type, data, transfer) {
   const m = Object.assign({ type, __fromEngine: true }, data);
@@ -2802,6 +3109,32 @@ function fsWrite(Module, path, bytes) {
 
 const modelLoads = {};  // modelId -> in-flight load promise (dedupes concurrent init/enable)
 async function ensureAsr(modelId) {
+  /* Whisper base.en probe (bench only): the record's "base.en stalls" note was written about
+     the browser-Whisper line, not about the Moonshine models the app ships. Load it through the
+     same wasm runtime so it can be measured on the same pipeline and clips. */
+  if (modelId === 'whisper') {
+    if (recognizers.whisper) { currentModel = 'whisper'; return; }
+    if (!asrModule) asrModule = await loadWasmModule('asr');
+    const dir = '/mdl-whisper';
+    if (!asrModule.FS.analyzePath(dir).exists) asrModule.FS.mkdir(dir);
+    const files = [['encoder.onnx', '/assets/model/whisper/encoder.onnx'], ['decoder.onnx', '/assets/model/whisper/decoder.onnx'], ['tokens.txt', '/assets/model/whisper/tokens.txt']];
+    const tLoad = performance.now();
+    for (const [local, url] of files) {
+      const buf = new Uint8Array(await (await fetch(url)).arrayBuffer());
+      fsWrite(asrModule, dir + '/' + local, buf);
+      post('model-progress', { modelId: 'whisper', file: local, pct: 1 });
+    }
+    recognizers.whisper = new self.VaniAsrGlue.OfflineRecognizer({
+      featConfig: { sampleRate: 16000, featureDim: 80 },
+      modelConfig: {
+        whisper: { encoder: dir + '/encoder.onnx', decoder: dir + '/decoder.onnx', language: 'en', task: 'transcribe', tailPaddings: -1, enableTokenTimestamps: 0, enableSegmentTimestamps: 0 },
+        tokens: dir + '/tokens.txt', numThreads: 1, provider: 'cpu', debug: 0,
+      },
+    }, asrModule);
+    currentModel = 'whisper';
+    post('whisper-load', { ms: Math.round(performance.now() - tLoad) });
+    return;
+  }
   const spec = MODELS[modelId];
   if (!spec) throw new Error('unknown model id ' + JSON.stringify(modelId) + ' (expected one of: ' + Object.keys(MODELS).join(', ') + ')');
   if (!asrModule) asrModule = await loadWasmModule('asr');
@@ -2817,12 +3150,17 @@ async function ensureAsr(modelId) {
     let buf = __BYTES[spec.assetPrefix + remote] || null;
     if (!buf) buf = await idbGet(modelId + '/' + remote);
     if (!buf && spec.baseUrl) {
-      buf = await download(spec.baseUrl + remote, p => post('model-progress', { modelId, file: local, pct: p }));
+      buf = await download(spec.baseUrl + remote, (p, n) => post('model-progress', { modelId, file: local, pct: p, bytes: n }));
     }
     if (!buf) throw new Error('missing model asset ' + remote);
     fsWrite(asrModule, dir + '/' + local, buf);
     post('model-progress', { modelId, file: local, pct: 1 });
-    if (spec.baseUrl) await idbPut(modelId + '/' + remote, buf);  // cache for next launch
+    /* Cache ALWAYS, not only when baseUrl is set. When the assets come from __BYTES (the
+       bundled/offline path) the JS copy is deleted on the next line, so without an IndexedDB
+       copy there is nothing left to rebuild a recogniser from: measured 2026-12-14, a rebuild
+       after an abort failed with "missing model asset encoder_model.ort" and the page stayed
+       dead for every later recording. */
+    await idbPut(modelId + '/' + remote, buf);  // cache for next launch and for a rebuild
     delete __BYTES[spec.assetPrefix + remote];  // let the JS copy be collected
     buf = null;
   }
@@ -2832,6 +3170,8 @@ async function ensureAsr(modelId) {
       moonshine: { preprocessor: '', encoder: dir + '/encoder.ort', uncachedDecoder: '', cachedDecoder: '', mergedDecoder: dir + '/decoder.ort' },
       tokens: dir + '/tokens.txt', numThreads: 1, provider: 'cpu', debug: 0,
     },
+    decodingMethod: HARNESS.decmethod || 'greedy_search',
+    maxActivePaths: HARNESS.beam,
   }, asrModule);
   currentModel = modelId;
   // without refine only the active model stays resident
@@ -2927,11 +3267,12 @@ async function ensureVad() {
   if (vad) return;
   if (!vadModule) vadModule = await loadWasmModule('vad');
   vad = self.VaniVadGlue.createVad(vadModule, {
-    sileroVad: { model: './silero_vad.onnx', threshold: 0.5, minSpeechDuration: 0.25, minSilenceDuration: 0.55, maxSpeechDuration: 8, windowSize: VAD_WIN }, // 8s: wasm decode aborts past ~10s in one segment (measured); stay well under
+    sileroVad: { model: './silero_vad.onnx', threshold: HARNESS.vadthr, minSpeechDuration: 0.25, minSilenceDuration: 0.55, maxSpeechDuration: 8, windowSize: VAD_WIN }, // 8s: wasm decode aborts past ~10s in one segment (measured); stay well under
     sampleRate: 16000, numThreads: 1, provider: 'cpu', debug: 0,
   });
 }
 
+let initLoadState = null;
 let denoiserPromise = null;
 let denoiseWanted = false;
 let seWarmTimer = null;
@@ -2948,10 +3289,23 @@ function scheduleDenoiseWarm() {
       .catch((e) => { useDenoise = false; denoiseWanted = false; post('denoise-unavailable', { message: (e && e.message) || String(e) }); post('denoise-state', { on: false, status: 'unavailable' }); });
   }, 2000);
 }
+/* The denoiser's wasm is fetched on demand (js/assets.js lazySe) so the first visit does not pay
+   12.5 MB for a toggle that is off by default. If the bytes are not here yet, ask the page for them
+   and wait rather than failing: the page answers with a se-assets message. */
+let seAssetsResolve = null;
+function ensureSeBytes() {
+  if (__BYTES[WASM_NAME.se]) return Promise.resolve();
+  post('se-assets-needed', {});
+  return new Promise((resolve, reject) => {
+    seAssetsResolve = resolve;
+    setTimeout(() => { if (seAssetsResolve === resolve) { seAssetsResolve = null; reject(new Error('speech-enhancement assets were not supplied within 30 s')); } }, 30000);
+  });
+}
 function ensureDenoiser() {
   if (denoiser) return Promise.resolve();
   if (denoiserPromise) return denoiserPromise; // background warm and explicit toggle can race
   denoiserPromise = (async () => {
+    await ensureSeBytes();
     if (!seModule) seModule = await loadWasmModule('se');
     denoiser = self.VaniSeGlue.createOfflineSpeechDenoiser(seModule, {
       model: { gtcrn: { model: './gtcrn.onnx' }, numThreads: 1, provider: 'cpu', debug: 0 },
@@ -2960,15 +3314,236 @@ function ensureDenoiser() {
   return denoiserPromise;
 }
 
-function asrDecode(samples) { return decodeWith(currentModel, samples); }
+/* Greedy decoding of unresolvable audio emits runs and cycles of one word ("Bo Bo Bo"
+   ninety-nine times on a padded segment boundary; the same shape inside 0 dB babble).
+   Collapse a run of one word to one, and a 1-3 word pattern repeated 3+ times to one
+   copy. Measured: neutral on clean padded clips, -15 to -21 points WER on the 0 dB set. */
+function collapseRepeats(text) {
+  if (!text || !HARNESS.loops) return text;
+  const k = w => w.toLowerCase().replace(/[^a-z0-9']/g, '');
+  const words = text.trim().split(/\s+/);
+  if (words.length < 4) return text;
+  const out = [];
+  let i = 0;
+  let collapsed = false;
+  while (i < words.length) {
+    let hit = false;
+    for (let p = 1; p <= 3; p++) {
+      if (i + 2 * p > words.length) break;
+      let reps = 1;
+      while (i + (reps + 1) * p <= words.length) {
+        let same = true;
+        for (let q = 0; q < p; q++) if (k(words[i + q]) !== k(words[i + reps * p + q])) { same = false; break; }
+        if (!same) break;
+        reps++;
+      }
+      if (reps >= 3) { for (let q = 0; q < p; q++) out.push(words[i + q]); i += reps * p; hit = true; collapsed = true; break; }
+    }
+    if (!hit) { out.push(words[i]); i++; }
+  }
+  /* The representative of a removed run carries that word's punctuation with it, so a run at
+     the end of the text leaves "no," behind. A trailing comma or colon is never something the
+     view should produce: strip it from the last surviving word, only when a run was removed. */
+  if (collapsed && out.length) out[out.length - 1] = out[out.length - 1].replace(/[,;:]+$/, '');
+  return out.join(' ');
+}
+/* Outcome-based padding gate: decode the segment without context and with it, then keep the
+   padded text only when it CONTAINS the unpadded text as a contiguous run (at most one
+   difference) and has more words - i.e. padding recovered an edge, not invented content.
+   Any other disagreement keeps the unpadded decode. */
+/* Non-speech annotations. Whisper emits captions for audio events - "[ Sound Effects ]",
+   "[gunshot]", "(gun firing)", "(motor running)" - and one of them lands at the end of a segment
+   as a word the user never said (measured 2026-12-16 on the file path: 1633, 1549, 1593, 1605).
+   The strip is a CLOSED vocabulary and the bracket must hold nothing else, because stripping any
+   parenthesised text would eat real content such as "(2026)" or an aside. Every removal is logged
+   with the vocabulary version so a deletion is auditable rather than silent. */
+const ANNOT_VOCAB_VERSION = 1;
+const ANNOT_VOCAB = ['sound effects', 'gunshot', 'gun firing', 'motor running', 'laughter', 'applause', 'music', 'silence', 'blank audio', 'inaudible', 'no speech'];
+function stripAnnotations(text) {
+  if (!text) return {text: text, removed: []};
+  const removed = [];
+  const out = String(text).replace(/[\[\(]([^\[\]\(\)]{1,40})[\]\)]/g, (m, inner) => {
+    const k = inner.toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').replace(/[^a-z ]/g, '').trim();
+    if (!ANNOT_VOCAB.includes(k)) return m;
+    removed.push(inner.trim());
+    return '';
+  }).replace(/\s+/g, ' ').trim();
+  return {text: out, removed};
+}
+function chooseDecode(a, b) {
+  const A = (a || '').trim().split(/\s+/).filter(Boolean), B = (b || '').trim().split(/\s+/).filter(Boolean);
+  const k = w => w.toLowerCase().replace(/[^a-z0-9']/g, '');
+  if (!A.length && !B.length) return {text: '', why: 'both-empty'};
+  if (!A.length) return {text: b, why: 'unpadded-empty'};
+  if (!B.length) return {text: a, why: 'padded-empty'};
+  const ka = A.map(k), kb = B.map(k);
+  if (ka.join(' ') === kb.join(' ')) return {text: a, why: 'agree'};
+  /* Position, not distance: padding can legitimately change the START (the VAD trims
+     onsets) and the END (a segment may be cut). It cannot legitimately change the MIDDLE.
+     Align the two word lists and accept the padded decode only when every difference sits
+     in the first or last EDGE words. */
+  const EDGE = 3;
+  const n = ka.length, m = kb.length;
+  const dp = Array.from({length: n + 1}, () => new Array(m + 1).fill(0));
+  for (let i = 1; i <= n; i++) dp[i][0] = i;
+  for (let j = 1; j <= m; j++) dp[0][j] = j;
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++) {
+    dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (ka[i - 1] === kb[j - 1] ? 0 : 1));
+  }
+  let i = n, j = m, middle = 0, edge = 0;
+  while (i > 0 || j > 0) {
+    const diag = i > 0 && j > 0 ? dp[i - 1][j - 1] + (ka[i - 1] === kb[j - 1] ? 0 : 1) : Infinity;
+    const up = i > 0 ? dp[i - 1][j] + 1 : Infinity;
+    const left = j > 0 ? dp[i][j - 1] + 1 : Infinity;
+    if (diag <= up && diag <= left) {
+      if (ka[i - 1] !== kb[j - 1]) { if (i <= EDGE || i > n - EDGE) edge++; else middle++; }
+      i--; j--;
+    } else if (up <= left) { if (i <= EDGE || i > n - EDGE) edge++; else middle++; i--; }
+    else { if (i <= EDGE || i > n - EDGE) edge++; else middle++; j--; }
+  }
+  if (middle === 0 && edge > 0 && m > n) return {text: b, why: 'padded-edges-only'};
+  if (middle === 0 && edge === 0) return {text: a, why: 'agree'};
+  return {text: a, why: 'keep-unpadded'};
+}
+/* A transcript cannot be faster than a person can speak. Measured 2026-12-13 on noise with no
+   speech in it: white noise decodes to 14.88 words per second of audio (a decoder loop - "the
+   same as the same as the same as"), against a worst real-speech clip of 8.60 and a speech
+   median of 2.2-2.3. Fast human speech tops out around 5-6 words per second, so a ceiling at
+   12 removes the runaway class with ~25% headroom on the speech side.
+   What it does NOT do: babble with no speech sits at 2.65 wps, a plausible rate, so this
+   cannot see it. It is a guard for the runaway class only, not a fix for noise transcription.
+   Rates are per decode call (per segment on the file path), which is sharper than the
+   per-clip figures the benches report. */
+const MAX_WORDS_PER_SEC = 12;
+/* Observable, because a silent discard needs an audit: every discarded segment is kept with
+   its text and rate, and the app can tell "nothing was heard" from "everything was heard and
+   discarded" - two different experiences that both look like an empty transcript. */
+const discards = [];
+/* Work counters: hardware-independent units for the on-device claim. Decoded audio seconds per
+   audio second says how many passes the engine makes; tokens per audio second says how much text
+   it commits. Both are counts, not timings, so they mean the same thing on a phone. */
+const WORK = { decodeCalls: 0, decodedSamples: 0, tokens: 0 };
+let guardDrops = 0;
+let segGuardFires = 0;
+let lastGuardShape = null;   // 'attractor' | 'density' - what the last guard firing looked like   // guard firings within the current segment: 1 = single terminal repetition
+let lastDecodeError = null;
+let asrReinit = null;      // in-flight re-init, so concurrent decodes do not each rebuild
+let rebuildsThisSession = 0;   // reset at live-start; a clip that always aborts must not rebuild forever
+const MAX_REBUILDS = 3;
+/* An abort leaves the recogniser unusable. Rebuild it once; coalesce callers onto one rebuild. */
+function reinitAsr(modelId) {
+  if (asrReinit) return asrReinit;
+  if (rebuildsThisSession >= MAX_REBUILDS) {
+    post('engine-reinit', { model: modelId || currentModel, cause: 'cap-reached', ok: false });
+    return Promise.resolve();
+  }
+  rebuildsThisSession++;
+  const m = modelId || currentModel;
+  try { if (recognizers[m] && recognizers[m].free) recognizers[m].free(); } catch (e) {}
+  recognizers[m] = null;
+  asrReinit = ensureAsr(m)
+    .then(() => { post('engine-reinit', { model: m, cause: 'rebuilt', ok: true }); })
+    .catch(err => { post('engine-reinit', { model: m, cause: 'reinit-failed', err: String((err && err.message) || err) }); })
+    .finally(() => { asrReinit = null; });
+  return asrReinit;
+}
+let recoveredLoops = 0;
+function asrDecode(samples, depth) {
+  let raw;
+  try {
+    raw = decodeWith(currentModel, samples);
+  } catch (err) {
+    /* An emscripten abort leaves the wasm runtime unusable, so without this ONE bad session
+       kills transcription for the rest of the page's life: the person records again and gets
+       nothing, with no reason shown, because the module is already dead. Drop the recogniser so
+       the next decode rebuilds it, and say so. Measured 2026-12-14: the abort is an uncaught C++
+       exception thrown inside the decode (___cxa_throw / __Unwind_RaiseException). */
+    lastDecodeError = String((err && err.message) || err);
+    post('engine-reinit', { model: currentModel, cause: 'decode-abort', err: lastDecodeError });
+    reinitAsr(currentModel);
+    return '';
+  }
+  const text = collapseRepeats(raw);
+  if (text) WORK.tokens += text.trim().split(/\s+/).filter(Boolean).length;
+  const dur = samples.length / 16000;
+  if (!text || !dur) return text;
+  const words = text.trim().split(/\s+/).filter(Boolean).length;
+  if (words / dur > MAX_WORDS_PER_SEC) {
+    guardDrops++;
+    if (discards.length < 500) discards.push({ words, audio_s: Math.round(dur * 100) / 100, wps: Math.round((words / dur) * 10) / 10, text: text.slice(0, 200) });
+    if (typeof window !== 'undefined') window.__VANI_DISCARDS = discards;
+    /* WHERE the attractor starts, as a fraction of the transcript: count the trailing run of
+       repeated tokens and report the position where the repetition begins. If every firing lands
+       near the end, the prefix cut cannot truncate real speech. */
+    {
+      const toks = text.trim().split(/\s+/).filter(Boolean);
+      let run = 1;
+      for (let i = toks.length - 2; i >= 0 && toks[i].toLowerCase() === toks[toks.length - 1].toLowerCase(); i--) run++;
+      /* TWO SHAPES trip this guard and they are not the same defect:
+         - attractor: a long trailing run of one repeated token (1573: 65 of 93).
+         - density: a transcript simply too long for its segment, no repetition (1557: 22 words in
+           1.54 s, trailing run 1).
+         Only the attractor is a decoder loop; a density failure is a bad segment, and truncating it
+         makes an already-too-long transcript shorter. The recovery therefore depends on the shape. */
+      lastGuardShape = run >= 3 ? 'attractor' : 'density';
+      post('guard-fire', { audio_s: Math.round(dur * 100) / 100, words: toks.length, trailing_run: run, shape: lastGuardShape, rep_start_frac: Math.round((toks.length - run) / Math.max(1, toks.length) * 1000) / 1000 });
+    }
+    /* A discarded loop is not the end of the story. Decode the same audio in halves and keep the
+       result if it clears the SAME guard; report it as `repetition-recovered` so a recovered clip
+       is never counted as a clean one. Measured 2026-12-14: halving a buffer that loops or aborts
+       decodes cleanly, and this is the same mechanism that recovered clips 1526 and 1616. */
+    /* Recovery choice: a single terminal repetition (first firing on this segment) is best served by
+       the cheap prefix cut; repeated re-entry is served by halving, which is what shipped before.
+       Measured 2026-12-14: 1573 fires once and the prefix cut is better on both WER and calls; 1557
+       fires three times and the prefix cut costs three extra decodes. */
+    if (!depth) segGuardFires++;
+    const usePrefix = HARNESS.looprecov === 'prefix' || (HARNESS.looprecov === 'auto' && segGuardFires === 1 && lastGuardShape === 'attractor');
+    if (!depth && samples.length >= 16000 && usePrefix) {
+      /* Prefix recovery: the transcript is correct up to the final word and then repeats it, so
+         drop the tail and decode what remains. Cheaper than halving (one decode instead of two). */
+      const keep = Math.max(16000, Math.floor(samples.length * Math.max(0.3, Math.min(0.98, HARNESS.looprecovcut))));
+      const head = asrDecode(samples.subarray(0, keep), 1);
+      const w = head ? head.trim().split(/\s+/).filter(Boolean).length : 0;
+      if (head && w / dur <= MAX_WORDS_PER_SEC) {
+        recoveredLoops++;
+        post('repetition-recovered', { audio_s: Math.round(dur * 100) / 100, words: w, guard_words: words, prefix_cut: keep / samples.length });
+        return head;
+      }
+    }
+    if (!depth && samples.length >= 16000) {
+      const mid = Math.floor(samples.length / 2);
+      const a = asrDecode(samples.subarray(0, mid), 1);
+      const b = asrDecode(samples.subarray(mid), 1);
+      const joined = ((a || '') + ' ' + (b || '')).trim();
+      const w2 = joined ? joined.split(/\s+/).filter(Boolean).length : 0;
+      if (joined && w2 / dur <= MAX_WORDS_PER_SEC) {
+        recoveredLoops++;
+        post('repetition-recovered', { audio_s: Math.round(dur * 100) / 100, words: w2, guard_words: words });
+        return joined;
+      }
+    }
+    return '';
+  }
+  return text;
+}
+let lastResultKeys = null, lastResultJson = null;
 function decodeWith(modelId, samples) {
+  WORK.decodeCalls++;
+  WORK.decodedSamples += samples.length;
   const rec = recognizers[modelId];
   if (!rec) throw new Error('model not loaded: ' + modelId);
   const stream = rec.createStream();
   stream.acceptWaveform(16000, samples);
   rec.decode(stream);
+  let ep = null;
+  if (HARNESS.eplog) { try { ep = rec.isEndpoint ? !!rec.isEndpoint(stream) : null; } catch (e) { ep = 'err'; } }
   const r = rec.getResult(stream);
+  /* MEASUREMENT KNOB: what the recogniser actually returns. The wrapper maps the result JSON
+     straight through, so whether per-token or per-segment probabilities exist at all is a question
+     about this object, not about the engine's design - and a confidence-based guard needs them. */
+  try { lastResultKeys = Object.keys(r); lastResultJson = JSON.stringify(r).slice(0, 800); } catch (e) {}
   stream.free();
+  if (HARNESS.eplog) post('endpoint-log', { endpoint: ep, samples: samples.length });
   return (r.text || '').trim();
 }
 function denoisePcm(pcm) {
@@ -2992,8 +3567,109 @@ function speechPush(win) {
   }
   speechBuf.set(win, speechLen); speechLen += win.length;
 }
+/* MEASUREMENT KNOB, not a product setting: ?seglivecap=<seconds> force-finalizes the
+   open segment once it reaches that age, so a cap can be measured without editing this
+   bundle per run. Absent, invalid or zero = today's behaviour: no cap. */
+const LIVE_CAP_SAMPLES = (() => {
+  try {
+    const v = Number(new URLSearchParams((self.location && self.location.search) || '').get('seglivecap'));
+    return Number.isFinite(v) && v > 0 ? Math.round(v * 16000) : 0;
+  } catch (e) { return 0; }
+})();
+/* Partial previews decode only the last LIVE_WINDOW_S seconds of the open segment.
+
+   This is now a product setting, not a measurement knob, because the measurement said so: the
+   live path re-decodes the whole open segment on every partial, about 17 times per 7 s segment,
+   which is more decode than realtime allows. Measured 2026-12-13 on a 79 s session, in a worker
+   so the page could not freeze and hide it: whole-segment partials grew the queue until a final
+   arrived 24.7 s after its audio, and the same session with a 2 s window kept every final inside
+   1.4 s with a byte-identical transcript - partials are preview and never reach the transcript.
+   ?segwindow=<seconds> overrides it; ?segwindow=0 restores whole-segment partials. */
+const LIVE_WINDOW_S = (() => {
+  try {
+    const q = new URLSearchParams((self.location && self.location.search) || '').get('segwindow');
+    if (q === '0') return 0;                    // whole-segment partials, for comparison only
+    const v = Number(q);
+    /* 1 s, not 2: the tuned configuration measured 1.78 decoded seconds per audio second at
+       realtime against the shipped 4.22, with WER identical on every clip compared. The cost is a
+       preview that updates less often and sees 1 s of context instead of 2 - recorded here and in
+       the commit because no ratio table shows it. */
+    return Number.isFinite(v) && v > 0 ? v : 1;
+  } catch (e) { return 2; }
+})();
+const LIVE_WINDOW_SAMPLES = Math.round(LIVE_WINDOW_S * 16000);
+/* MEASUREMENT KNOBS (see the cap/window knobs above). ?segpreview=splice builds the
+   preview from a committed prefix plus a bounded tail decode; ?segpreview=both emits
+   every partial in both forms so the boundary can be diffed. Default: today's behaviour. */
+const PREVIEW_MODE = (() => {
+  try { return new URLSearchParams((self.location && self.location.search) || '').get('segpreview') || ''; } catch (e) { return ''; }
+})();
+const PREVIEW_TAIL = 16000;      // 1 s tail decode
+const PREVIEW_OVERLAP = 6400;    // 0.4 s of re-decoded overlap for reconciliation
+let previewPrefix = '', previewPrefixLen = 0;
+/* Append-only preview (2026-12-13). The preview is the text the person watches while they
+   speak, and a preview that takes words back cannot be trusted: measured on 79 s of speech,
+   the previous whole-segment preview took text back on 69 of 107 updates (80 of 90 once the
+   partial window was bounded). So the published preview only ever appends. The decoder may
+   revise an earlier word; when it does, this holds the preview where it stands until the next
+   decode agrees again, and publishes the extension at that point. Nothing already shown is
+   ever withdrawn, so a partial always starts with the previous partial of the same segment.
+   previewShownWords is per segment and is reset when a segment finishes or a take starts. */
+let previewShownWords = [];   // what the person can see, only ever grows
+let previewPrevFresh = [];    // the previous decode of this segment, the confirmation source
+let segNo = 0;                // segments finished, whether or not they produced text
+const previewWord = (w) => String(w).toLowerCase().replace(/[’']/g, '').replace(/[^\p{L}\p{N}]/gu, '');
+const previewEq = (a, b) => previewWord(a) === previewWord(b);
+const previewRangeEq = (a, ai, b, bi, n) => { for (let j = 0; j < n; j++) if (!previewEq(a[ai + j], b[bi + j])) return false; return true; };
+/* Append-only preview by confirmation.
+
+   A word is published only after two consecutive decodes have produced it in the same place.
+   The new decode is matched against the tail of the previous one; the matched run is the region
+   both decodes agree on, and it is the only thing that gets appended. Published text is
+   therefore always an extension of what is already shown: nothing is retracted, and nothing is
+   appended twice.
+
+   Why confirmation and not just "append whatever is new": measured on 79 s of speech, appending
+   each decode's new words without confirmation duplicated text badly (240 words published for a
+   116-word transcript, "turn off air conditioners" ten times), because when the decoder loops the
+   overlap lands inside the loop and every pass appends more of it. A word has to be seen twice
+   before it is safe to show. The cost is one decode step of delay, and it is measured: the
+   preview trails the speech by that step for as long as the two decodes keep agreeing. */
+function appendOnlyPreview(text) {
+  const fresh = String(text || '').split(/\s+/).filter(Boolean);
+  if (!fresh.length) return '';
+  const prev = previewPrevFresh;
+  previewPrevFresh = fresh;
+  if (!prev.length) return '';            // first decode of the segment confirms nothing yet
+  const lim = Math.min(prev.length, fresh.length);
+  let k = 0;
+  for (let kk = lim; kk > 0; kk--) { if (previewRangeEq(prev, prev.length - kk, fresh, 0, kk)) { k = kk; break; } }
+  if (k === 0) return '';
+  const confirmed = prev.slice(prev.length - k);
+  let already = 0;
+  const maxA = Math.min(confirmed.length, previewShownWords.length);
+  for (let a = maxA; a > 0; a--) { if (previewRangeEq(previewShownWords, previewShownWords.length - a, confirmed, 0, a)) { already = a; break; } }
+  if (already >= confirmed.length) return '';
+  previewShownWords = previewShownWords.concat(confirmed.slice(already));
+  return previewShownWords.join(' ');
+}
+function mergePreview(prefix, tail) {
+  const pw = prefix.split(/\s+/).filter(Boolean), tw = tail.split(/\s+/).filter(Boolean);
+  let k = Math.min(pw.length, tw.length);
+  for (; k > 0; k--) {
+    if (pw.slice(pw.length - k).join(' ').toLowerCase() === tw.slice(0, k).join(' ').toLowerCase()) break;
+  }
+  return pw.concat(tw.slice(k)).join(' ');
+}
 let inSpeech = false;
+/* did this session ever produce words? The VAD can miss a whole clip (10 dB babble,
+   measured 2026-12-13), in which case the person gets a blank transcript even though the
+   audio is there and the engine can read it. live-stop falls back to one decode of the
+   whole buffer when nothing was produced. */
+let liveProduced = false;
+let finalSeen = false;   // set only where a FINAL is committed; liveProduced also turns true on a partial
 let lastPartialAt = 0;
+let lastPartialLen = 0;   // speechLen at the last whole-segment partial decode
 let captureChunks = [];
 let captureLen = 0;
 let liveTiming = { decodeMs: 0, audioMs: 0 };
@@ -3033,41 +3709,429 @@ function liveFeed(chunk) {
     vad.acceptWaveform(win);
     const detected = vad.isDetected();
     if (detected) {
-      if (!inSpeech) { inSpeech = true; speechLen = 0; lastPartialAt = 0; }
+      if (!inSpeech) { inSpeech = true; speechLen = 0; lastPartialAt = 0; lastPartialLen = 0; }
       speechPush(win);
     } else if (inSpeech) {
       speechPush(win);
     }
     while (!vad.isEmpty()) {
       const seg = vad.front(); vad.pop();
-      finishSegment(seg.samples);
+      finishSegment(seg.samples, seg.start);
+      inSpeech = false; speechLen = 0;
+    }
+    /* knob only: close a segment that has grown past the cap, so the partial re-decode
+       never runs on a segment older than the cap */
+    if (LIVE_CAP_SAMPLES && inSpeech && speechLen >= LIVE_CAP_SAMPLES) {
+      finishSegment(speechBuf.subarray(0, speechLen));
       inSpeech = false; speechLen = 0;
     }
     // first partial of an utterance lands at 200ms of speech; steady-state
     // partials keep the 300ms floor (fewer, more accurate re-decodes)
     const partialFloor = lastPartialAt === 0 ? 3200 : 4800;
-    if (inSpeech && speechLen > partialFloor && performance.now() - lastPartialAt > 400) {
+    /* Growth gate: a partial re-decodes the WHOLE segment from its start, so at realtime feeding
+       the same audio is decoded over and over (measured 2026-12-14: 6.45 decoded seconds per audio
+       second on 1526, 31 decode calls). Requiring new audio before re-decoding cuts that; default
+       0 keeps the shipped behaviour. */
+    const growth = HARNESS.partialgrowth * 16000;
+    if (inSpeech && speechLen > partialFloor && performance.now() - lastPartialAt > 400 && (speechLen - lastPartialLen >= growth)) {
+      lastPartialLen = speechLen;
       lastPartialAt = performance.now();
-      const pcm = speechBuf.subarray(0, speechLen);
-      const t0 = performance.now();
-      const text = asrDecode(pcm);
-      liveTiming.decodeMs += performance.now() - t0;
-      liveTiming.audioMs = captureLen / 16;
-      if (text) post('partial', { text });
+      if (PREVIEW_MODE === 'splice' || PREVIEW_MODE === 'both') {
+        const from = Math.max(0, previewPrefixLen - PREVIEW_OVERLAP);
+        const tail = speechBuf.subarray(from, Math.min(speechLen, from + PREVIEW_TAIL + PREVIEW_OVERLAP));
+        const t0 = performance.now();
+        const tailText = asrDecode(tail);
+        liveTiming.decodeMs += performance.now() - t0;
+        const spliced = mergePreview(previewPrefix, tailText);
+        if (PREVIEW_MODE === 'both') {
+          const t1 = performance.now();
+          const whole = asrDecode(speechBuf.subarray(0, speechLen));
+          liveTiming.decodeMs += performance.now() - t1;
+          post('preview-debug', { whole, spliced, seg: segSeq, len: speechLen });
+        }
+        previewPrefix = spliced; previewPrefixLen = speechLen;
+        liveTiming.audioMs = captureLen / 16;
+        if (spliced) post('partial', { text: spliced, seg: segNo + 1 });
+      } else {
+        const pcm = LIVE_WINDOW_SAMPLES && speechLen > LIVE_WINDOW_SAMPLES
+          ? speechBuf.subarray(speechLen - LIVE_WINDOW_SAMPLES, speechLen)
+          : speechBuf.subarray(0, speechLen);
+        const t0 = performance.now();
+        const text = asrDecode(pcm);
+        liveTiming.decodeMs += performance.now() - t0;
+        liveTiming.audioMs = captureLen / 16;
+        if (text) { const shown = appendOnlyPreview(text); if (shown) { liveProduced = true; post('partial', { text: shown, seg: segNo + 1 }); } }
+      }
     }
   }
 }
 
-function finishSegment(samples) {
-  if (!samples || samples.length < 3200) return;
+const liveSegRows = [];
+const PREROLL_SAMPLES = Math.round(HARNESS.preroll * 16000);
+let lastSegEnd = NaN;   // absolute sample index where the previous segment ended
+/* Copy a range of the captured audio by absolute sample index. captureChunks holds the whole
+   session, so this is what lets a segment be prefixed with the audio that preceded its onset. */
+function captureRange(from, len) {
+  const out = new Float32Array(Math.max(0, len));
+  let pos = 0, o = 0;
+  for (const c of captureChunks) {
+    const cEnd = pos + c.length;
+    if (cEnd > from && o < out.length) {
+      const s = Math.max(0, from - pos);
+      const e = Math.min(c.length, from + out.length - pos);
+      if (e > s) { out.set(c.subarray(s, e), o); o += e - s; }
+    }
+    pos = cEnd;
+    if (o >= out.length) break;
+  }
+  return out.subarray(0, o);
+}
+/* Bounded decode: the recogniser returns NOTHING above ~9.25 s and throws an uncaught C++ exception,
+   so a segment longer than the ceiling is cut into EQUAL pieces that each fit and the pieces are
+   joined. Equal pieces, not fixed 8 s plus a remainder: a short remainder is where the quarters
+   experiment lost words. This is the mitigation the live-stop fallback has carried since
+   2026-12-14, applied where segments are actually decoded - the fallback only runs when the whole
+   session produced no final, so a session that lost one long segment kept its other segments and
+   never reached it. Measured 2026-12-14: 1583's 12.21 s segment decoded to nothing on the live path
+   and to the reference's first 12.6 s near verbatim as two 6.1 s halves. */
+/* Digit-rate guard. A phone number the engine RECITED rather than heard is fluent, real and
+   dialable, and nothing in the wording shows it: measured 2026-12-15, "7654321098" came back as
+   "1-800-439-5732", which is KPFA's published donation line - memorised, not guessed.
+   Measured over 30 spoken numbers: the recited outputs ran at 9.06 and 9.28 digits per second of
+   segment audio and a decoder loop at 14.37, while every other clip was at or below 3.89, so a
+   threshold of 6 fires on the three unsupported outputs and on none of the 27 correct ones.
+   THIS IS NOT VERIFICATION. A single clean recitation of ten digits in a 2 s segment is 5 digits
+   per second and passes, so a number that passes is "not obviously unsupported", never "verified".
+   Nothing is shown for a passing number on purpose: a marker on every number trains the person to
+   ignore the one that matters. */
+const DIGITS_OF = (() => {
+  const W = {zero:'0',oh:'0',one:'1',two:'2',three:'3',four:'4',five:'5',six:'6',seven:'7',eight:'8',nine:'9'};
+  return text => {
+    const toks = String(text || '').toLowerCase().match(/[a-z]+|\d+/g) || [];
+    let out = '';
+    for (const tk of toks) { if (/^\d+$/.test(tk)) out += tk; else if (tk in W) out += W[tk]; }
+    return out;
+  };
+})();
+/* A segment whose digits CHANGE when 30 ms is trimmed off each end is a segment where the digits did
+   not come from the acoustics. Marker only, never a reject: the false-positive rate on real recorded
+   speech is unmeasured (30 synthesised clips, tiny model, file path), and the one false positive
+   observed is on the format the engine handles best. */
+/* FOURTH NET: format, not confidence. Length, leading digit and the country/area rules for the
+   locale. It cannot see a mid-number substitution, so it is not a general answer - but it is aimed
+   at the class the other three are blind to (a one-digit error that leaves a stable, human-rate,
+   unknown string), and it needs no build change.
+   India: a mobile is 10 digits starting 6-9; a landline is 0 + area code (first digit 1-5) + number,
+   11 digits; with the country code, 91 + a 10-digit mobile. Anything else is not a phone number
+   this engine can have heard. */
+const PHONE_FORMAT = (() => {
+  const base = s => {
+    if (/^91[6-9]\d{9}$/.test(s)) return true;              // country code + mobile
+    if (/^[6-9]\d{9}$/.test(s)) return true;                // mobile
+    if (/^0[1-5]\d{9}$/.test(s)) return true;               // landline with trunk 0
+    if (/^(1800|1860)\d{6,7}$/.test(s)) return true;         // toll-free
+    return false;
+  };
+  return s => {
+    if (base(s)) return true;
+    /* A leading 00 is an international prefix: the number is outside this locale, which is not the
+       same as invalid. Not flagging it is the point - the net's job is to recognise a shape it
+       knows, not to judge a number from somewhere else. */
+    if (/^00/.test(s) && s.length > 10) return true;
+    /* Digits beyond a valid base are an EXTENSION, not a violation. Measured 2026-12-15: these three
+       extensions take the adversarial false-positive rate from 3 of 6 to 0 of 6 and change nothing
+       the net catches, because no wrong number in the corpus depends on the shapes being absent. */
+    for (let k = 1; k <= 4; k++) {
+      if (s.length - k >= 7 && base(s.slice(0, s.length - k))) return true;
+    }
+    return false;
+  };
+})();
+function formatGuard(text) {
+  const ds = DIGITS_OF(text);
+  if (ds.length < 7) return null;
+  if (PHONE_FORMAT(ds)) return null;
+  return {digits: ds.length, shape: 'format', head: ds.slice(0, 2)};
+}
+
+const STABILITY_TRIM = 480;   // 30 ms at 16 kHz
+function stabilityGuard(text, pcm, rawSamples, startIdx) {
+  const ds = DIGITS_OF(text);
+  if (ds.length < 7 || !pcm) return null;
+  const shift = Math.round(HARNESS.stabshift * 16);
+  let pert = null;
+  if (shift > 0 && rawSamples && Number.isFinite(startIdx)) {
+    /* boundary moved, same length: the live path's own way of cutting, shifted by stabshift ms */
+    const moved = captureRange(Math.floor(startIdx) + shift, rawSamples.length);
+    if (moved && moved.length === rawSamples.length) pert = moved;
+  }
+  if (!pert) {
+    if (pcm.length <= STABILITY_TRIM * 2 + 3200) return null;
+    pert = pcm.subarray(STABILITY_TRIM, pcm.length - STABILITY_TRIM);
+  }
+  let alt;
+  try { alt = DIGITS_OF(asrDecode(pert)); }
+  catch (e) { lastDecodeError = null; return null; }
+  lastDecodeError = null;
+  if (alt === ds) return null;
+  return {digits: ds.length, shape: 'unstable', alt_digits: alt.length, shift_ms: HARNESS.stabshift,
+    digits_per_s: Math.round((ds.length / (pcm.length / 16000)) * 100) / 100};
+}
+
+const DIGIT_RATE_MAX = 6;
+/* SECOND NET, and it is a NET, NOT A FIX. The strings this engine has been OBSERVED to recite.
+   1-800-439-5732 is KPFA's published fund-drive line; the output has also produced its vanity
+   spelling "1-800-HEY-KP", which is the proof that the mechanism is retrieval of memorised copy
+   rather than a number prior. A denylist covers only what is known and must never be described as
+   a fix for recitation - it is a net under a known failure while the real fix waits on a build
+   that can produce per-token probabilities. */
+const MEMORISED_DIGITS = ['18004395732'];
+const MEMORISED_VANITY = /\bhey[\s-]?k/i;
+function digitGuard(text, audioS) {
+  const s = String(text || '').replace(/\D/g, '');
+  if (s.length < 7 || !audioS) return null;
+  const rate = s.length / audioS;
+  const seen = MEMORISED_DIGITS.find(d => s.includes(d)) || (MEMORISED_VANITY.test(String(text)) ? 'vanity' : null);
+  if (seen) return {digits: s.length, digits_per_s: Math.round(rate * 100) / 100, shape: 'memorised', match: seen};
+  if (rate <= DIGIT_RATE_MAX) return null;
+  /* Two shapes, and they deserve different words: a repeated block or a long run of one digit is a
+     BROKEN transcript (48 digits from a 10-digit number), not a wrong number. */
+  let loop = /(\d)\1{5,}/.test(s);
+  for (let q = 1; !loop && q * 2 <= s.length; q++) {
+    if (s.slice(0, q).repeat(Math.ceil(s.length / q)).slice(0, s.length) === s) loop = true;
+  }
+  return {digits: s.length, digits_per_s: Math.round(rate * 100) / 100, shape: loop ? 'loop' : 'recited'};
+}
+
+const SEG_DECODE_MAX = Math.round(HARNESS.segdecodemax * 16000);
+
+/* Resident-memory probe: the wasm heap is pre-allocated, so heap_mb is a constant and says
+   nothing about a second model. What a second model actually costs is bytes held in the wasm
+   filesystem plus whatever the JS heap has grown to, sampled when both branches are live. */
+function memProbe() {
+  let fsBytes = 0, files = 0;
+  try {
+    const walk = (node) => {
+      if (!node) return;
+      if (node.contents && node.contents.length !== undefined) { fsBytes += node.contents.length; files++; }
+      if (node.contents && typeof node.contents === 'object' && !node.contents.length) for (const k in node.contents) walk(node.contents[k]);
+    };
+    walk(asrModule && asrModule.FS && asrModule.FS.root);
+  } catch (e) { fsBytes = -1; }
+  const js = (typeof performance !== 'undefined' && performance.memory && performance.memory.usedJSHeapSize) ? Math.round(performance.memory.usedJSHeapSize / 1048576 * 10) / 10 : null;
+  return {fs_mb: fsBytes >= 0 ? Math.round(fsBytes / 1048576 * 10) / 10 : null, fs_files: files, js_heap_mb: js};
+}
+
+/* Split a long buffer at the quietest point near the nominal boundary instead of at a fixed
+   sample count. A fixed split lands mid-phrase and the recogniser invents a plausible word at the
+   start of the next piece (measured 2026-12-16 on clip 1595: "Bible" and "Ivy" appear only when
+   the buffer is split at 5.01 s, and never on the same audio decoded whole). The split point
+   moves at most `slack` samples either way, so the pieces stay under the decode ceiling. */
+function quietSplit(pcm, nominal, slack) {
+  const win = 320;            // 20 ms
+  const lo = Math.max(win, nominal - slack);
+  const hi = Math.min(pcm.length - win, nominal + slack);
+  if (hi <= lo) return nominal;
+  let best = nominal, bestE = Infinity;
+  for (let o = lo; o <= hi; o += win) {
+    let e = 0;
+    for (let i = o; i < o + win; i++) e += pcm[i] * pcm[i];
+    if (e < bestE) { bestE = e; best = o + (win >> 1); }
+  }
+  return best;
+}
+
+function decodeBounded(pcm) {
+  if (!SEG_DECODE_MAX || pcm.length <= SEG_DECODE_MAX) return asrDecode(pcm);
+  const n = Math.ceil(pcm.length / SEG_DECODE_MAX);
+  const per = Math.ceil(pcm.length / n);
+  const parts = [];
+  let threw = 0, start = 0;
+  for (let k = 0; k < n; k++) {
+    let end = (k === n - 1) ? pcm.length : Math.min(pcm.length, start + per);
+    if (k < n - 1) end = quietSplit(pcm, end, 8000);   // search +/- 0.5 s for the quietest point
+    if (end <= start) end = Math.min(pcm.length, start + per);
+    let piece = pcm.subarray(start, end);
+    /* a piece that starts mid-phrase makes the recogniser invent a word at its first frames
+       (measured 2026-12-16: "Bible" / "Ivy" on clip 1595). 0.3 s of digital silence in front
+       gives the decoder a clean onset. */
+    if (start > 0) {
+      const pad = new Float32Array(4800);
+      const joined2 = new Float32Array(pad.length + piece.length);
+      joined2.set(pad, 0); joined2.set(piece, pad.length);
+      piece = joined2;
+    }
+    let t = asrDecode(piece);
+    if (lastDecodeError) { threw++; lastDecodeError = null; }
+    /* Trailing-word gate (HARNESS.tailgate): whisper appends a word nobody said at the end of a segment -
+       "You" on two of four clean bench clips, "♪♪♪" on the two-speaker fixture. The engine cannot see
+       whisper's no_speech_prob (sherpa-onnx's result exposes text, not that field), so the test is
+       behavioural: decode the same audio without its last 0.6 s; if that text is the SAME WORDS in the same
+       order minus exactly one trailing word, the trailing word is unsupported by the audio and is dropped.
+       Costs one extra decode per piece, measured and reported. */
+    if (HARNESS.tailgate && t) {
+      const cut = piece.length - 9600;
+      if (cut > 1600) {
+        try {
+          const short = (asrDecode(piece.subarray(0, cut)) || '').trim();
+          const tw = t.trim().split(/\s+/).filter(Boolean);
+          const sw = short.split(/\s+/).filter(Boolean);
+          const k = w => w.toLowerCase().replace(/[^a-z0-9']/g, '');
+          const oneFewer = sw.length === tw.length - 1 && sw.every((w, i) => k(w) === k(tw[i]));
+          /* mode 2: the piece decodes to a fragment and its last 0.6 s decodes to NOTHING - the audio under
+             the fragment carries no words, which is the shape of a segment made of trailing near-silence. */
+          const emptyTail = sw.length === 0 && tw.length <= 2;
+          if (oneFewer || (HARNESS.tailgate >= 2 && emptyTail)) {
+            post('tailgate', {dropped: oneFewer ? tw[tw.length - 1] : tw.join(' '), kept_words: sw.length, mode: oneFewer ? 1 : 2});
+            t = short;
+          }
+        } catch (e) { /* a failed gate leaves the text as decoded */ }
+      }
+    }
+    if (t) parts.push(t);
+    start = end;
+  }
+  let joined = parts.join(' ').trim();
+  if (HARNESS.annotstrip && joined) {
+    const sr = stripAnnotations(joined);
+    if (sr.removed.length) { post('annot-strip', {where: 'decodeBounded', removed: sr.removed, n: sr.removed.length, vocab: ANNOT_VOCAB_VERSION}); joined = sr.text; }
+  }
+  post('seg-split', {pieces: n, per_s: Math.round(per / 160) / 100, audio_s: Math.round(pcm.length / 160) / 100,
+    pieces_with_text: parts.length, threw, chars: joined.length,
+    /* the per-piece text, so a stitch-side filter can be designed on what the pieces actually
+       said at the boundary rather than on the joined transcript (2026-12-16). */
+    pieces_text: parts.slice()});
+  return joined;
+}
+
+function finishSegment(samples, startIdx) {
+  previewPrefix = ''; previewPrefixLen = 0;
+  previewShownWords = [];
+  previewPrevFresh = [];
+  const mySeg = ++segNo;   // counts segments that produce no text too, so a caller can group partials
+  if (!samples || samples.length < 3200) {
+    if (HARNESS.livedump) liveSegRows.push({i: mySeg, len_s: samples ? Math.round(samples.length) / 16000 : 0, text: null, dropped: 'shorter than 0.2 s'});
+    return;
+  }
   let pcm = samples;
+  if (PREROLL_SAMPLES > 0 && Number.isFinite(startIdx) && startIdx > 0) {
+    let want = Math.min(PREROLL_SAMPLES, Math.floor(startIdx));
+    if (HARNESS.prerollauto) {
+      const gap = Number.isFinite(lastSegEnd) ? Math.max(0, Math.floor(startIdx) - lastSegEnd) : Math.floor(startIdx);
+      want = Math.min(want, gap);
+    }
+    /* Three fillings: the real preceding audio, hard zeros, and zeros plus a 10 ms raised-cosine
+       fade-in on the segment's first samples. The third arm exists to separate "zero samples are
+       harmful" from "a step discontinuity at the join is harmful": it keeps the zeros but removes
+       the step. */
+    let pre;
+    if (HARNESS.prerollpad === 'silence' || HARNESS.prerollpad === 'fade') pre = new Float32Array(want);
+    else pre = captureRange(startIdx - want, want);
+    if (pre.length) {
+      const joined = new Float32Array(pre.length + samples.length);
+      joined.set(pre, 0); joined.set(samples, pre.length);
+      if (HARNESS.prerollpad === 'fade') {
+        const ramp = Math.min(Math.round(0.01 * 16000), samples.length);
+        for (let k = 0; k < ramp; k++) joined[pre.length + k] *= 0.5 - 0.5 * Math.cos(Math.PI * (k + 1) / ramp);
+      }
+      pcm = joined;
+    }
+  }
+  segGuardFires = 0;
+  if (HARNESS.segnorm > 0 && pcm.length) {
+    let peak = 0;
+    for (let i = 0; i < pcm.length; i++) { const a = pcm[i] < 0 ? -pcm[i] : pcm[i]; if (a > peak) peak = a; }
+    const target = Math.pow(10, HARNESS.segnorm / 20);
+    if (peak > 1e-9) {
+      const g = target / peak;
+      const out = new Float32Array(pcm.length);
+      for (let i = 0; i < pcm.length; i++) out[i] = Math.max(-1, Math.min(1, pcm[i] * g));
+      post('seg-norm', { from_db: Math.round(20 * Math.log10(peak) * 10) / 10, to_db: HARNESS.segnorm, gain: Math.round(g * 100) / 100 });
+      pcm = out;
+    }
+  }
+  if (HARNESS.segdither > 0 && pcm.length) {
+    /* Real recordings never contain digital zero: trailing silence is the noise floor. Padding with
+       exact zeros hands the decoder a perfectly constant feature stream and a discontinuity at the
+       join, which is an input it would not see in training. Pad with noise matched to this
+       segment's own quietest decile instead. */
+    const FR = 400, levels = [];
+    for (let o = 0; o + FR <= pcm.length; o += FR) {
+      let e = 0;
+      for (let i = 0; i < FR; i++) e += pcm[o + i] * pcm[o + i];
+      levels.push(Math.sqrt(e / FR));
+    }
+    levels.sort((a, b) => a - b);
+    const floor = levels.length ? Math.max(levels[Math.floor(levels.length * 0.1)], 1e-5) : 1e-5;
+    const pad = Math.round(HARNESS.segdither * 16000);
+    const out = new Float32Array(pcm.length + pad);
+    out.set(pcm, 0);
+    let seed = 12345;
+    for (let i = 0; i < pad; i++) {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      const u = (seed / 0x7fffffff) * 2 - 1;
+      out[pcm.length + i] = u * floor * 1.732;   // uniform scaled to the measured RMS
+    }
+    post('seg-dither', { floor_db: Math.round(20 * Math.log10(floor) * 10) / 10, seconds: HARNESS.segdither });
+    pcm = out;
+  }
+  if (HARNESS.segpad > 0) {
+    const pad = Math.round(HARNESS.segpad * 16000);
+    const out = new Float32Array(pcm.length + pad);
+    out.set(pcm, 0);
+    pcm = out;
+  }
+  if (HARNESS.trimtail && pcm.length > 16000) {
+    /* The looping clips share a long trailing silence (1573: 2.0 s; 1557: 9.2 s of a 10.68 s clip)
+       and a very low level (peaks -47.7 and -53.3 dBFS). A decode that runs past the end of speech
+       is a classic way to lose the end-of-sequence and loop, so trim the tail to the last frame
+       above -60 dBFS plus 0.2 s. */
+    /* trimtail=1 cuts at an ABSOLUTE -60 dBFS, which for a clip whose peak is -47.7 is above the
+       speech itself: it trims the body, not the tail. trimtail=2 sets the threshold relative to
+       this segment's own peak (peak - 27 dB), so the rule has a physical meaning and behaves the
+       same for a loud clip and a quiet one. */
+    const FR = 400;
+    let peak = 0;
+    for (let i = 0; i < pcm.length; i++) { const a = pcm[i] < 0 ? -pcm[i] : pcm[i]; if (a > peak) peak = a; }
+    const peakDb = 20 * Math.log10(Math.max(peak, 1e-9));
+    const thr = HARNESS.trimtail >= 2 ? peakDb - 27 : -60;
+    let end = pcm.length;
+    for (let o = pcm.length - FR; o >= 0; o -= FR) {
+      let e = 0;
+      for (let i = 0; i < FR; i++) e += pcm[o + i] * pcm[o + i];
+      if (20 * Math.log10(Math.max(Math.sqrt(e / FR), 1e-9)) > thr) { end = Math.min(pcm.length, o + FR + 3200); break; }
+      end = o;
+    }
+    if (end < pcm.length) pcm = pcm.subarray(0, end);
+  }
   if (useDenoise && denoiser) pcm = denoiseOrRaw(pcm);
   const t0 = performance.now();
-  const text = asrDecode(pcm);
+  const text = decodeBounded(pcm);
   liveTiming.decodeMs += performance.now() - t0;
+  /* QUALITY TRIGGER probe: the retry policy only fires on mechanical failure (a loop or an abort),
+     so a quietly wrong transcript never triggers anything - 1548 produced WER 40% on the plain path
+     with ratio 1.32, the cheapest and worst row in the work table. Re-decode the segment in halves
+     and report word agreement: disagreement is a cheap, decoder-internal signal that the transcript
+     is not trustworthy, without needing a confidence API the engine does not expose. */
+  if (HARNESS.qualitycheck && text && pcm.length >= 16000) {
+    const mid = Math.floor(pcm.length / 2);
+    const a = asrDecode(pcm.subarray(0, mid)) || '';
+    const b = asrDecode(pcm.subarray(mid)) || '';
+    const norm = (t) => String(t).toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean);
+    const A = new Set(norm(text)), B = new Set(norm(a + ' ' + b));
+    let inter = 0; for (const w of A) if (B.has(w)) inter++;
+    post('quality-flag', { words: A.size, half_words: B.size, overlap: A.size ? Math.round(inter / A.size * 1000) / 1000 : null });
+  }
+  if (HARNESS.livedump) liveSegRows.push({i: mySeg, len_s: Math.round(pcm.length) / 16000, seg_s: Math.round(samples.length) / 16000, preroll_s: Math.round((pcm.length - samples.length)) / 16000, start_s: Number.isFinite(startIdx) ? Math.round(startIdx) / 16000 : null, text: text || null, dropped: text ? null : 'decoded to nothing'});
   if (!text) return;
+  lastSegEnd = Number.isFinite(startIdx) ? Math.floor(startIdx) + samples.length : NaN;
   const segId = ++segSeq;
-  post('final', { text, t: captureLen / 16000, segId });
+  liveProduced = true;
+  finalSeen = true;
+  const segGuard = digitGuard(text, pcm.length / 16000)
+    || (HARNESS.formatloc === 'in' ? formatGuard(text) : null)
+    || (HARNESS.stability ? stabilityGuard(text, pcm, samples, startIdx) : null);
+  post('final', { text, t: captureLen / 16000, segId, seg: mySeg, digit_guard: segGuard });
   if (refineWanted) {
     refineQueue.push({ segId, samples: pcm.slice() });  // pcm may view speechBuf: own it
     pumpRefine();
@@ -3077,7 +4141,7 @@ function finishSegment(samples) {
 function liveStop() {
   if (vad) {
     vad.flush();
-    while (!vad.isEmpty()) { const seg = vad.front(); vad.pop(); finishSegment(seg.samples); }
+    while (!vad.isEmpty()) { const seg = vad.front(); vad.pop(); finishSegment(seg.samples, seg.start); }
     vad.reset();
   }
   inSpeech = false; speechLen = 0; livePending = []; livePendingLen = 0;
@@ -3085,6 +4149,7 @@ function liveStop() {
   const timing = { decodeMs: Math.round(liveTiming.decodeMs), audioMs: Math.round(liveTiming.audioMs) };
   captureChunks = []; captureLen = 0; liveTiming = { decodeMs: 0, audioMs: 0 };
   liveActive = false;
+  if (HARNESS.livedump) { post('live-segs', { segs: liveSegRows.slice(), audio_s: Math.round(audio.length) / 16000 }); liveSegRows.length = 0; }
   return { audio, timing };
 }
 
@@ -3100,13 +4165,39 @@ const __handler = async (ev) => {
         // Wait for both branches before reporting failure. Otherwise the
         // surviving load can post progress after the retry UI has reset, or
         // overlap a second init when the person retries immediately.
-        const loads = await Promise.allSettled([ensureAsr(m.modelId || 'tiny'), ensureVad()]);
+        /* ?offlinemodel=base selects the offline model for a measurement run. Absent means tiny,
+           which is what ships. The message's modelId still wins when it is present. */
+        const offlineModelWanted = (() => {
+          try { return new URLSearchParams((self.location && self.location.search) || '').get('offlinemodel') || ''; } catch (e) { return ''; }
+        })();
+        post('harness-probe', {offlinemodel: offlineModelWanted, fromMessage: m.modelId || null});
+        /* the query parameter is a measurement override and wins over the page's own start,
+           which carries the model it was initialised with */
+        /* Track each load's own state. "The page is not usable" cannot distinguish a VAD the live path
+           waits on from a fetch that never settles at all - and allSettled only tolerates a failure if
+           the promise actually settles (parent, 2026-12-16). */
+        const asrP = ensureAsr(offlineModelWanted || m.modelId || 'tiny');
+        const vadP = ensureVad();
+        initLoadState = {asr: 'pending', vad: 'pending', at: Math.round(performance.now())};
+        asrP.then(() => { initLoadState.asr = 'fulfilled'; }, (e) => { initLoadState.asr = 'rejected: ' + ((e && e.message) || e); });
+        vadP.then(() => { initLoadState.vad = 'fulfilled'; }, (e) => { initLoadState.vad = 'rejected: ' + ((e && e.message) || e); });
+        const loads = await Promise.allSettled([asrP, vadP]);
         const failed = loads.find(result => result.status === 'rejected');
         if (failed) throw failed.reason;
         useDenoise = !!m.denoise; // init and persisted UI choice must agree
         denoiseWanted = useDenoise;
         post('ready', { modelId: currentModel, denoise: denoiseWanted ? 'warming' : 'off' });
         scheduleDenoiseWarm();
+        break;
+      }
+      case 'init-state': {
+        post('init-state', {state: initLoadState, now: Math.round(performance.now())});
+        break;
+      }
+      case 'se-assets': {
+        if (m.assets) for (const k in m.assets) __BYTES[k] = m.assets[k];
+        if (seAssetsResolve) { const r = seAssetsResolve; seAssetsResolve = null; r(); }
+        if (denoiseWanted) scheduleDenoiseWarm();
         break;
       }
       case 'set-denoise': {
@@ -3144,32 +4235,363 @@ const __handler = async (ev) => {
         liveIntentTimer = setTimeout(() => { liveIntent = false; }, 10000); // denial path never sends live-start
         break;
       case 'live-start':
-        await ensureVad();
+        /* One setup, one fork. The estimator reset, live-ready and the estimator state itself each
+           lived in only one branch of this fork and each produced a bug (2026-12-16). Everything both
+           engines share runs before the fork now; only work that genuinely differs stays inside it,
+           and each remaining branch-local statement has a stated reason to be there. */
+        WORK.streamResetRan = 0;
+        if (HARNESS.streamreset) {
+          WORK.streamResetRan = 1;
+          WORK.streamPeak = 0; WORK.streamGainTrace = []; WORK.streamGainUsed = 0;
+          WORK.streamClip = (m && m.clip) || '';
+          WORK.streamChunks = 0; WORK.streamDecodes = 0; WORK.streamLastText = '';
+        }
         liveIntent = false;
         clearTimeout(liveIntentTimer);
+        captureChunks = []; captureLen = 0; liveTiming = { decodeMs: 0, audioMs: 0 }; WORK.streamSegStart = 0; WORK.provDone = 0; WORK.lastProvAt = 0; WORK.provMs = 0; WORK.provCount = 0; WORK.segFullText = '';
+        WORK.streamStarts = (WORK.streamStarts || 0) + 1;
+        if (LIVE_ENGINE === 'stream') {
+          /* Branch-local: the streaming engine owns its own recogniser and stream object. */
+          await ensureLiveOnline();
+          liveStream = liveOnline.createStream();
+        } else {
+          /* Branch-local: the offline engine needs its VAD, its ASR module and its own preview
+             bookkeeping. None of it exists in the streaming path. */
+          await ensureVad();
+          /* A previous session may have dropped the recogniser on an abort. Guarantee one here so a
+             new recording is never fed into a page with no ASR behind it. */
+          rebuildsThisSession = 0;
+          WORK.decodeCalls = 0; WORK.decodedSamples = 0; WORK.tokens = 0;
+          if (!recognizers[currentModel]) { try { await ensureAsr(currentModel); } catch (e) { post('engine-reinit', { model: currentModel, cause: 'live-start-failed', err: String((e && e.message) || e) }); } }
+          previewPrefix = ''; previewPrefixLen = 0; previewShownWords = []; previewPrevFresh = [];
+          inSpeech = false; speechLen = 0; livePending = []; livePendingLen = 0;
+          if (vad) vad.reset();
+        }
+        /* Say out loud that the engine is listening, from the shared path so neither branch can
+           forget it. Until this existed a caller that fed audio straight after live-start lost every
+           chunk that arrived while ensureVad() was still running, and the loss was invisible: the
+           chunks were accepted and dropped by `if (!liveActive) break`. Measured 2026-12-14: a bench
+           that fed immediately lost the first 4 s of an 8 s clip and its transcript looked like a
+           product defect. */
         liveActive = true;
-        captureChunks = []; captureLen = 0; liveTiming = { decodeMs: 0, audioMs: 0 };
-        inSpeech = false; speechLen = 0; livePending = []; livePendingLen = 0;
-        if (vad) vad.reset();
+        post('live-ready', {});
         break;
-      case 'live-chunk':
-        if (liveActive) liveFeed(new Float32Array(m.buffer));
+      case 'live-chunk': {
+        if (!liveActive) break;
+        let pcm = new Float32Array(m.buffer);
+        if (LIVE_ENGINE === 'stream') {
+          /* Input level normalisation, shipped. The preview path used to hand the raw chunk to
+             acceptWaveform with no gain at all, and a quiet recording produced no preview: clip 1595
+             peaks at -44.2 dBFS, decodes 31 times and returns the empty string, while the same audio
+             decodes fine through the offline path (measured 2026-12-16). Measured over 25 real clips:
+             13/25 clips produced a preview before, 25/25 after, mean finals 71.0% -> 28.9%.
+
+             The estimator: gain = target / peak, where the peak is the loudest sample of the recent
+             stream, decaying 0.94 per 100 ms chunk (~1.5 s), seeded from the first chunk's own level
+             so the opening 100 ms is not amplified relative to the rest. Gain only ever amplifies
+             (clamped 1..64), so loud audio passes through untouched - a constant gain fixes the quiet
+             clips and breaks the loud ones (1583 9.4% -> 37.5%), which is why this is per-utterance.
+
+             Device check outstanding: every number above is desktop Chrome through the corpus
+             harness. Nothing has been measured on a phone. */
+          const src = new Float32Array(m.buffer);
+          let pk = 0;
+          for (let i = 0; i < src.length; i++) { const a = src[i] < 0 ? -src[i] : src[i]; if (a > pk) pk = a; }
+          if (!WORK.streamPeak) WORK.streamPeak = pk;
+          WORK.streamPeak = Math.max(pk, WORK.streamPeak * 0.94);
+          const gg = Math.max(1, Math.min(64, 0.5 / Math.max(WORK.streamPeak, 1e-6)));
+          pcm = new Float32Array(src.length);
+          for (let i = 0; i < src.length; i++) pcm[i] = Math.max(-1, Math.min(1, src[i] * gg));
+          WORK.streamGainUsed = Math.round(gg * 100) / 100;
+          if (!WORK.streamGainTrace) WORK.streamGainTrace = [];
+          if (WORK.streamGainTrace.length < 3) WORK.streamGainTrace.push(Math.round(gg * 100) / 100);
+          captureChunks.push(pcm); captureLen += pcm.length;
+          const t0 = performance.now();
+          liveStream.acceptWaveform(16000, pcm);
+          WORK.streamDecodes = WORK.streamDecodes || 0;
+          while (liveOnline.isReady(liveStream)) { liveOnline.decode(liveStream); WORK.streamDecodes++; }
+          const r = liveOnline.getResult(liveStream);
+          liveTiming.decodeMs += performance.now() - t0;
+          liveTiming.audioMs = captureLen / 16;
+          const text = (r && r.text || '').trim();
+          WORK.streamChunks = (WORK.streamChunks || 0) + 1;
+          WORK.streamLastText = text;
+          /* Provisional first partial. Measured 2026-12-16: the streaming recogniser emits nothing
+             before ~1.4 s of audio (min 1.4, median 2.1 over 25 clips) and that floor is the model's,
+             not the pipeline's - the corpus's median trailing silence is 0.10 s, so there is no dead
+             audio to remove. A live caption cannot wait two seconds, so the first ~0.5 s of buffered
+             audio is decoded once through the offline model and shown immediately; the recogniser's
+             own partial replaces it as soon as it arrives, and the segment re-decode still settles the
+             final. Three promises, each measurable separately. */
+          if (!WORK.provDone && captureLen >= 8000) {
+            WORK.provDone = 1;
+            try {
+              const head = concat(captureChunks, captureLen);
+              const prov = (decodeBounded(head) || '').trim();
+              if (prov) post('partial', { text: collapseRepeats(prov), provisional: true, audio_s: Math.round(captureLen / 160) / 100 });
+            } catch (e) { post('prov-failed', { err: String((e && e.message) || e).slice(0, 120) }); }
+          }
+          if (text) post('partial', { text: collapseRepeats(text) });
+          if (liveOnline.isEndpoint(liveStream)) {
+            const segId = ++segSeq;
+            if (text) post('final', { text: collapseRepeats(text), t: captureLen / 16000, segId });
+            /* The streaming recogniser loses the opening of a segment: measured 2026-12-16 over 25
+               clips, the preview's deletions are 2.8x over-represented in the first quarter of the
+               reference and 19 of 25 previews open on the tail of a word ("UALLY" for "eventually").
+               The provisional final is therefore re-decoded once the segment is complete, from the
+               same audio buffer, and spliced over it - the preview keeps its latency, and the opening
+               is recovered by construction rather than by waiting for a pause. First segment only:
+               the loss is at a segment's start, and one extra decode per session is the whole cost. */
+            if (WORK.streamSegStart === undefined) WORK.streamSegStart = 0;
+            /* Every segment, not only the first: measured on clip 1551, the loss happens at EACH
+               segment's start - the recogniser endpoints mid-sentence and the next segment opens on
+               the tail of a word ("USE" for "because"). The cost is one offline decode per segment. */
+            {
+              try {
+                const from = WORK.streamSegStart, to = captureLen;
+                if (to - from > 1600) {
+                  const segAudio = concat(captureChunks, captureLen).subarray(from, to);
+                  const fixed = (decodeBounded(segAudio) || '').trim();
+                  if (fixed) post('final-replace', { text: fixed, segId, ms: Math.round(performance.now() - t0) });
+                }
+              } catch (e) { post('seg-redecode-failed', { err: String((e && e.message) || e).slice(0, 120) }); }
+            }
+            WORK.streamSegStart = captureLen;
+            liveOnline.reset(liveStream);
+          }
+          break;
+        }
+        liveFeed(pcm);
         break;
+      }
+      /* Harness-only: time a decode of an arbitrary buffer so the cost of a re-decode can be
+         measured as a curve over segment length instead of inferred from a median. Gated on
+         HARNESS.bench so the shipped path never takes this branch. */
+      case 'bench-decode': {
+        if (!HARNESS.bench) { post('bench-refused', {}); break; }
+        const bPcm = new Float32Array(m.buffer);
+        const bT0 = performance.now();
+        let bText = '';
+        try { bText = (decodeBounded(bPcm) || '').trim(); } catch (e) { bText = ''; }
+        post('bench-done', {audio_s: Math.round(bPcm.length / 160) / 100, ms: Math.round((performance.now() - bT0) * 10) / 10, chars: bText.length, rep: m.rep || 0});
+        break;
+      }
       case 'live-stop': {
+        if (LIVE_ENGINE === 'stream' && liveActive) {
+          post('stream-diag', {clip: WORK.streamClip || '', chunks: WORK.streamChunks || 0, decodes: WORK.streamDecodes || 0, last_text: WORK.streamLastText || '', gain: WORK.streamGainUsed || 0, peak: WORK.streamPeak || 0, gtrace: WORK.streamGainTrace || [], starts: WORK.streamStarts || 0, prov_ms: Math.round(WORK.provMs || 0), prov_count: WORK.provCount || 0, audio_ms: Math.round(captureLen / 16), resetBefore: WORK.streamResetBefore, resetRan: WORK.streamResetRan || 0});
+          WORK.streamChunks = 0; WORK.streamDecodes = 0; WORK.streamLastText = '';
+          const r = liveOnline.getResult(liveStream);
+          const text = (r && r.text || '').trim();
+          const stopSeg = ++segSeq;
+          if (text) post('final', { text, t: captureLen / 16000, segId: stopSeg });
+          const audio = concat(captureChunks, captureLen);
+          /* The last segment has no endpoint of its own, so its opening loss has to be repaired here,
+             the same way the endpoint path repairs an earlier segment: re-decode the span from the
+             last reset to the end, and splice the result over the provisional final. Measured
+             2026-12-16: clips whose text only settles at stop (1578, 1593, 1549) were still opening
+             on a word fragment until this existed. */
+          if (stopSeg > 0 && audio.length > 1600) {
+            try {
+              const from = Math.min(WORK.streamSegStart || 0, audio.length);
+              const fixed = (decodeBounded(audio.subarray(from)) || '').trim();
+              if (fixed) post('final-replace', { text: fixed, segId: stopSeg, at: 'stop' });
+            } catch (e) { post('seg-redecode-failed', { where: 'stop', err: String((e && e.message) || e).slice(0, 120) }); }
+          }
+          const timing = { decodeMs: Math.round(liveTiming.decodeMs), audioMs: Math.round(liveTiming.audioMs) };
+          captureChunks = []; captureLen = 0; liveTiming = { decodeMs: 0, audioMs: 0 };
+          liveActive = false; liveIntent = false; clearTimeout(liveIntentTimer);
+          if (liveStream) { liveStream.free(); liveStream = null; }
+          /* The streaming recogniser loses the first one to two seconds of a session
+             (docs/LEADING-WORD-LOSS.md), so its own transcript is not what gets saved. The
+             buffered audio is decoded through the offline path and the page replaces the
+             transcript with that. Without this, a recording saved from this branch keeps a
+             transcript missing its opening and nothing on screen says so. */
+          let sessionRefined = null;
+          try {
+            await ensureAsr(currentModel);
+            /* Stamp which offline model actually produced the saved transcript: the label on this
+               number was wrong for a whole session because nothing recorded it. */
+            post('asr-model', {modelId: currentModel});
+            sessionRefined = (decodeBounded(audio) || '').trim();
+          } catch (e) { sessionRefined = null; }
+          if (sessionRefined) post('session-refined', { text: sessionRefined, audio_s: Math.round(audio.length / 160) / 100, source: 'offline' });
+          post('work', { decode_calls: WORK.decodeCalls, decoded_audio_s: Math.round(WORK.decodedSamples) / 16000, tokens: WORK.tokens, heap_mb: (asrModule && asrModule.HEAPU8) ? Math.round(asrModule.HEAPU8.length / 1048576 * 10) / 10 : null, ...memProbe(), heap_keys: asrModule ? Object.keys(asrModule).filter(k => /heap|memory/i.test(k)).join(',') : null });
+        post('live-stopped', { buffer: audio.buffer, timing }, [audio.buffer]);
+          break;
+        }
         liveIntent = false;
         clearTimeout(liveIntentTimer);
         const { audio, timing } = liveStop();
+        /* The guarantee: a session that never produced a word still hands back the words.
+           The VAD can miss an entire clip - at 10 dB babble FLEURS 1548 sits just under the
+           shipped threshold (detects at 0.40, not at 0.45) and produced no partials and no
+           final - while the same audio decodes at 26.7% WER once the engine sees it. So when
+           nothing was produced, decode the buffered audio once and post it. Guarded by RMS so
+           a genuinely quiet recording still comes back empty instead of invented. */
+        /* WHAT THIS GUARANTEES: the transcript is not EMPTY. What it does NOT guarantee: that
+           the transcript is TRUE. On a loud-babble clip with no target speech the normal live
+           path emits a confident invented sentence (measured 2026-12-13: "It's real
+           disadvantage. I'm going to do a presence in Valley for 10 minutes.") and no
+           fallback-side gate can fix that, because it happens before this code runs. The
+           fallback is not a quality gate.
+           Open risk, stated here rather than discovered later: a session whose audio is loud
+           babble that the VAD misses entirely would pass the RMS guard and be decoded into
+           words nobody said. Measured 2026-12-13: a pure-babble clip at a realistic level does
+           NOT exercise this path - the VAD detects it and the normal live path transcribes the
+           babble itself (1 final, invented sentence, with the fallback both on and off), so
+           that failure is baseline behaviour, not this code. The guard's reverse case is
+           therefore still unmeasured. */
+        const dropsBeforeStop = guardDrops;
+        let fbErr = null, fbBufLen = -1;
+        let liveRms = 0;
+        { let e = 0; for (let i = 0; i < audio.length; i++) e += audio[i] * audio[i]; liveRms = audio.length ? Math.sqrt(e / audio.length) : 0; }
+        /* NOTE: keyed on liveProduced, which turns true as soon as a PARTIAL is shown. A session
+           that showed a partial and never produced a final would therefore skip this fallback.
+           Tried keying it on `segSeq === 0` on 2026-12-14 and the whole block stopped being
+           reached on 1526 (no probe, no final, no event) - cause not yet found, so the verified
+           condition is kept and the open question is recorded in docs/FINDINGS-2026-12-13.md. */
+        if (!finalSeen && audio.length >= 16000) {
+          const rms = liveRms;
+          if (HARNESS.noguard || rms > HARNESS.rmsguard) {            // default ~-50 dBFS: silence stays silent
+            const t0 = performance.now();
+            let fb = null;
+            lastDecodeError = null;
+            fbBufLen = audio.buffer ? audio.buffer.byteLength : -1;
+            try { fb = asrDecode(audio); } catch (err) {
+              lastDecodeError = String((err && err.message) || err);
+            }
+            fbErr = lastDecodeError;
+            if (!fb && fbErr) {
+              /* The decode failed because the recogniser was gone. Rebuild it and retry once: a
+                 session that aborted still gets its words if the audio is intact. */
+              try {
+                await reinitAsr(currentModel);
+                lastDecodeError = null;
+                /* Decode in bounded chunks. One decode of the whole 13.74 s buffer aborts with a
+                   C++ exception in the state a live session leaves behind, on audio that carries
+                   nothing a decoder can reject (0 NaN, 0 inf, max |sample| 0.61) and that decodes
+                   in one call on the file path. Two halves of the SAME buffer decode cleanly (57
+                   and 93 characters), so the abort depends on the size of one decode allocation,
+                   not on the samples. Chunks stay under the 8 s ceiling the VAD already uses. */
+                const CH = Math.max(1, Math.round(HARNESS.fallbackchunk * 16000));
+                const parts = [];
+                for (let o = 0; o < audio.length; o += CH) {
+                  const seg = audio.subarray(o, Math.min(o + CH, audio.length));
+                  let t = asrDecode(seg);
+                  /* Do NOT skip here. The first version skipped the chunk whenever the decode threw,
+                     before the retry below could run, so a chunk that threw was silently dropped
+                     while a chunk that merely returned nothing was retried - measured 2026-12-14:
+                     the same 5 s of audio decodes to 41 characters on the direct path right after
+                     the failure, so the retry path was the defect, not the audio. */
+                  const threw = !!lastDecodeError;
+                  lastDecodeError = null;
+                  /* A chunk that decodes to ZERO words is retried at half the size before it is
+                     accepted as empty. Above ~10 s a decode returns nothing instead of throwing
+                     (measured 2026-12-14: 9 s gives WER 7.4%, 10 s and above give no words, no
+                     error), so this turns a silent cliff into graceful degradation and makes the
+                     8 s default's distance from the boundary stop mattering. */
+                  if (!t && seg.length >= 16000) {
+                    /* Rebuild before the retry. A failed decode leaves the recogniser unable to
+                       decode anything: a direct 5 s chunk of this clip decodes at WER 22.2% while
+                       the SAME 5 s half, decoded right after a failed 10 s decode, returns
+                       nothing. So the retry needs a fresh instance, not just smaller audio. */
+                    /* Before rebuilding, ask whether the recogniser can decode ANYTHING: if the
+                       page carries an unrelated 5 s buffer (window.__PROBE), decode it here. Text
+                       means the poison is tied to the audio that failed; nothing means the
+                       recogniser is dead for everything and a rebuild is the only lever. */
+                    try {
+                      const pr = (typeof window !== 'undefined' && window.__PROBE) || null;
+                      if (pr) { const pt = asrDecode(pr); post('fallback-probe', { probe: 'unrelated', probe_len: pr.length, probe_text_len: pt ? pt.length : 0, err: lastDecodeError }); lastDecodeError = null; }
+                    } catch (e) {}
+                    try { await reinitAsr(currentModel); } catch (e) {}
+                    lastDecodeError = null;
+                    const mid = Math.floor(seg.length / 2);
+                    /* Same defect as the one that caused the cliff: do not skip the whole chunk
+                       because one half threw. Keep whatever the other half produced. */
+                    let a = asrDecode(seg.subarray(0, mid));
+                    const aThrew = !!lastDecodeError; lastDecodeError = null;
+                    if (aThrew) a = '';
+                    let b = asrDecode(seg.subarray(mid));
+                    const bThrew = !!lastDecodeError; lastDecodeError = null;
+                    if (bThrew) b = '';
+                    t = ((a || '') + ' ' + (b || '')).trim();
+                    if (t) post('repetition-recovered', { audio_s: Math.round(seg.length / 160) / 100, words: t.split(/\s+/).filter(Boolean).length, half_retry: 1, after_throw: threw ? 1 : 0 });
+                  }
+                  if (t) parts.push(t);
+                }
+                fb = parts.join(' ').trim();
+                fbErr = null;
+              } catch (err) { fbErr = String((err && err.message) || err); }
+            }
+            timing.decodeMs += Math.round(performance.now() - t0);
+            if (fb) { liveProduced = true; finalSeen = true; post('final', { text: fb, t: audio.length / 16000, segId: ++segSeq, fallback: 'chunked', digit_guard: digitGuard(fb, audio.length / 16000) || (HARNESS.stability ? stabilityGuard(fb, audio, null, NaN) : null) }); }
+            if (!fb) {
+              /* DIAGNOSTIC (temporary): name why the fallback returned nothing. A thrown decode
+                 and a detached/zero-length buffer both look like "decode-empty" from outside. */
+              let chk = 0;
+              for (let i = 0; i < audio.length; i += 97) chk = (chk * 31 + Math.round(audio[i] * 32767)) | 0;
+              post('fallback-probe', {
+                n: audio.length,
+                buf_len: audio.buffer ? audio.buffer.byteLength : -1,
+                view_len: audio.byteLength,
+                chk,
+                err: fbErr,
+                guard_drops: guardDrops - dropsBeforeStop,
+                model: currentModel,
+              });
+            }
+          }
+        }
+        /* A session that ends with no words must SAY SO. Silence reported as success is the
+           defect (measured 2026-12-14: FLEURS 1526, 1616, 1573 produced zero finals and no
+           error). The reason is named so the page can show it and so a run's failure is
+           diagnosable after the fact: too-short (nothing fed), below-rms-guard (the buffered
+           audio is quieter than -50 dBFS, so no fallback decode is attempted), decode-empty
+           (the fallback decoded the buffered audio and got nothing back). */
+        if (segSeq === 0) {
+          post('no-transcript', {
+            reason: audio.length < 16000 ? 'too-short' : (liveRms <= 0.003 ? 'below-rms-guard' : (guardDrops > dropsBeforeStop ? 'repetition-discarded' : (fbErr ? 'decode-threw' : 'decode-empty'))),
+            fb_err: fbErr, fb_buf_len: fbBufLen,
+            guard_drops: guardDrops - dropsBeforeStop,
+            audio_s: Math.round(audio.length / 160) / 100,
+            rms_db: audio.length ? Math.round(20 * Math.log10(Math.max(liveRms, 1e-9)) * 10) / 10 : null,
+          });
+        }
+        post('work', { decode_calls: WORK.decodeCalls, decoded_audio_s: Math.round(WORK.decodedSamples) / 16000, tokens: WORK.tokens, heap_mb: (asrModule && asrModule.HEAPU8) ? Math.round(asrModule.HEAPU8.length / 1048576 * 10) / 10 : null, ...memProbe(), heap_keys: asrModule ? Object.keys(asrModule).filter(k => /heap|memory/i.test(k)).join(',') : null });
         post('live-stopped', { buffer: audio.buffer, timing }, [audio.buffer]);
         pumpRefine();  // mic is off: base verifies the drafts now
         scheduleDenoiseWarm();
+        break;
+      }
+      /* DIAGNOSTIC: decode a buffer the caller supplies, right after a session that failed, to
+         ask whether the recogniser can decode ANYTHING. Text means the poison is tied to the audio
+         that failed; nothing means the recogniser is dead for everything. */
+      case 'probe-decode': {
+        const t = asrDecode(new Float32Array(m.buffer));
+        post('probe-result', { probe: m.probe || null, samples: m.buffer.byteLength / 4, text_len: t ? t.length : 0, head: t ? t.slice(0, 60) : null, err: lastDecodeError, keys: lastResultKeys, json: lastResultJson });
         break;
       }
       case 'transcribe-buffer': {
         await ensureAsr(m.modelId || currentModel);
         if (m.denoise) await ensureDenoiser();
         await ensureVad();
-        const samples = new Float32Array(m.buffer);
+        let samples = new Float32Array(m.buffer);
         const id = m.id;
+        /* Input level normalisation, the same rule the streaming preview now uses. The file path had
+           none: clip 1633 peaks at -40.9 dBFS and the whole-clip decode returned the EMPTY STRING,
+           while the same audio through whisper gave 5.3% (measured 2026-12-16). An empty transcript
+           with no indication that anything went wrong is the worst failure this product can produce,
+           so the fix belongs here and not only in the preview.
+           Amplify only (clamped 1..64): loud audio is passed through untouched, which is what keeps a
+           constant gain from breaking the loud clips. */
+        {
+          let pk = 0;
+          for (let i = 0; i < samples.length; i++) { const a = samples[i] < 0 ? -samples[i] : samples[i]; if (a > pk) pk = a; }
+          const g = Math.max(1, Math.min(64, 0.5 / Math.max(pk, 1e-6)));
+          WORK.fileGain = Math.round(g * 100) / 100;
+          WORK.filePeak = Math.round(pk * 100000) / 100000;
+          if (g > 1) { const scaled = new Float32Array(samples.length); for (let i = 0; i < samples.length; i++) scaled[i] = Math.max(-1, Math.min(1, samples[i] * g)); samples = scaled; }
+        }
         let segs = [];
         for (let off = 0; off < samples.length; off += VAD_WIN * 10) {
           vad.acceptWaveform(samples.subarray(off, Math.min(off + VAD_WIN * 10, samples.length)));
@@ -3179,32 +4601,369 @@ const __handler = async (ev) => {
         vad.flush();
         while (!vad.isEmpty()) { const s = vad.front(); vad.pop(); segs.push(s); }
         vad.reset();
+        /* Measurement knob, not a product setting: ?wholeclip=1 decodes the whole file in ONE
+           pass, no VAD segmentation and no stitching. It is the control that decides whether a
+           long-utterance gap belongs to the pipeline or to the model - same weights, one decode. */
+        /* The file path decodes the whole clip in ONE pass by default (2026-12-13). Measured on
+           the same splices at 62, 122 and 244 s, whole-clip is 2.6-7.1 points better than
+           segmenting and stitching, the gap does not grow with length, and the cost is linear
+           (11-13x realtime up to 9.4 minutes). ?wholeclip=0 restores the segmented path.
+           The live path is untouched: realtime needs segments. */
+        if (HARNESS.wholeclip || HARNESS.filewhole) segs = [{ samples, start: 0, end: samples.length }];
         if (!segs.length && samples.length > 1600) segs = [{ samples, start: 0, end: samples.length }];
         let pieces = [];
         let lastProgress = 0;
+        const segRows = [];
+        let floorDb = null;
         for (let i = 0; i < segs.length; i++) {
           let pcm = segs[i].samples;
           if (m.denoise && denoiser) pcm = denoiseOrRaw(pcm);
           const segStart = typeof segs[i].start === 'number' ? segs[i].start : 0;
-          // decode aborts in wasm past ~10s of audio in one call (measured):
-          // hard-chunk every segment under that, whatever the VAD emitted
-          const MAXSEG = 16000 * 8;
-          for (let c0 = 0; c0 < pcm.length; c0 += MAXSEG) {
-            const chunk = pcm.subarray(c0, Math.min(c0 + MAXSEG, pcm.length));
-            const t0 = performance.now();
-            const text = asrDecode(chunk);
-            const ms = performance.now() - t0;
-            if (text) {
-              pieces.push({ text, t0: (segStart + c0) / 16000, t1: (segStart + c0 + chunk.length) / 16000, ms: Math.round(ms) });
+          const segEnd = typeof segs[i].end === 'number' ? segs[i].end : segStart + pcm.length;
+          let feats = null, babbleLike = false;
+          if (HARNESS.padgate === 'snr' && floorDb === null) {
+            /* minimum-statistics noise floor for the whole utterance: 10th percentile of
+               512-sample frame RMS in dB. Padding is safe when the speech is well above
+               the floor; at 0 dB the floor is the babble and the gap collapses. */
+            const fl = [];
+            for (let o = 0; o + 512 <= samples.length; o += 512) {
+              let acc = 0;
+              for (let k = 0; k < 512; k++) acc += samples[o + k] * samples[o + k];
+              fl.push(20 * Math.log10(Math.sqrt(acc / 512) + 1e-9));
+            }
+            fl.sort((a, b) => a - b);
+            floorDb = fl.length ? fl[Math.floor(fl.length * 0.10)] : -120;
+          }
+          if (HARNESS.dumpsegs || HARNESS.padgate || HARNESS.dropnoise) {
+            const ctxS = Math.max(0.3, HARNESS.padpre), ctxE = Math.max(0.3, HARNESS.padpost);
+            const pre = samples.subarray(Math.max(0, Math.round(segStart - ctxS * 16000)), Math.round(segStart));
+            const post = samples.subarray(Math.round(segEnd), Math.min(samples.length, Math.round(segEnd + ctxE * 16000)));
+            const sp = segFeatures(pcm), fp = segFeatures(pre), fq = segFeatures(post);
+            feats = {dur_s: Math.round(pcm.length / 160) / 100, seg_flat: Math.round(sp.flat * 1e4) / 1e4, seg_rms: Math.round(sp.rms * 1e5) / 1e5,
+                     pre_flat: Math.round(fp.flat * 1e4) / 1e4, pre_rms: Math.round(fp.rms * 1e5) / 1e5,
+                     post_flat: Math.round(fq.flat * 1e4) / 1e4, post_rms: Math.round(fq.rms * 1e5) / 1e5};
+            feats.ctx_flat = Math.max(fp.flat, fq.flat);
+            feats.ctx_rms_ratio = sp.rms > 1e-6 ? Math.round(Math.max(fp.rms, fq.rms) / sp.rms * 1e4) / 1e4 : 0;
+            babbleLike = feats.ctx_flat >= HARNESS.flatthr && feats.ctx_rms_ratio >= HARNESS.ctxratio;
+          }
+          if (HARNESS.padgate === 'cmp') {
+            const MAXS = Math.round(16000 * HARNESS.maxseg);
+            if (pcm.length <= MAXS) {
+              const t0 = performance.now();
+              const rawText = collapseRepeats(asrDecode(pcm));
+              const a0 = Math.max(0, Math.round(segStart - (HARNESS.padpre || 0.3) * 16000));
+              const b0 = Math.min(samples.length, Math.round(segEnd + (HARNESS.padpost || 0.2) * 16000));
+              const padText = collapseRepeats(asrDecode(samples.subarray(a0, b0)));
+              const pick = chooseDecode(rawText, padText);
+              if (pick.text) pieces.push({text: pick.text, t0: segStart / 16000, t1: segEnd / 16000, ms: Math.round(performance.now() - t0)});
+              if (HARNESS.dumpsegs) segRows.push(Object.assign({i, text: pick.text, why: pick.why, raw: rawText, padded: padText, disagree: rawText !== padText}, feats || {}));
+              continue;
             }
           }
+          let usePad = !(HARNESS.padgate === 'babble' && babbleLike);
+          if (HARNESS.padgate === 'snr' && feats) {
+            const segDb = 20 * Math.log10(feats.seg_rms + 1e-9);
+            feats.snr_db = Math.round((segDb - floorDb) * 10) / 10;
+            usePad = feats.snr_db >= HARNESS.snrthr;
+          }
+          if ((HARNESS.padpre || HARNESS.padpost) && usePad) {
+            const a = Math.max(0, Math.round(segStart - HARNESS.padpre * 16000));
+            const b = Math.min(samples.length, Math.round(segEnd + HARNESS.padpost * 16000));
+            pcm = samples.subarray(a, b);
+          }
+          // decode aborts in wasm past ~10s of audio in one call (measured):
+          // hard-chunk every segment under that, whatever the VAD emitted
+          const MAXSEG = Math.round(16000 * HARNESS.maxseg);
+          /* Cut where the audio is quiet, not where the clock says.
+             Measured 2026-12-13: the same clips score 0% WER decoded individually and 39% spliced,
+             with deletions dominating - a fixed cut landing inside a word removes words rather
+             than mishearing them. So each cut is moved to the quietest 20 ms window within half a
+             second of the cap, which is where a word boundary can actually be. If the whole window
+             is speech there is nothing to find and the cut stays where the cap put it. */
+          const QUIET_WIN = 320;                       // 20 ms
+          /* ?cutsearch=<seconds> widens the search either side of the cap for a quieter boundary.
+             Measured 2026-12-13 on a 79 s splice, 184 reference words: 0.5 s 42.39%, 1.0 s 34.24%,
+             2.0 s 30.43%, 3.0 s 30.43% (saturated by the clamp below). So 2 s ships: it recovers
+             twelve points, and the remaining gap to the 13.71% per-utterance figure is where the
+             wasm's one-call length ceiling starts to bind. */
+          const CUT_SEARCH = (() => {
+            try { const v = Number(new URLSearchParams((self.location && self.location.search) || '').get('cutsearch')); return Number.isFinite(v) && v > 0 ? v : 2; } catch (e) { return 2; }
+          })();
+          const quietCut = (from, to) => {
+            const span = Math.round(CUT_SEARCH * 16000);
+            /* A cut may move later, but never past the length the wasm will decode in one call.
+               Measured 2026-12-13 by feeding one uncut buffer per length: 8 s decodes in 1106 ms,
+               8.5 s in 677 ms, 9.0 s in 599 ms, and 9.4 s traps with "Aborted(undefined)" - a hard
+               abort, not a slow path, and it takes the whole file's decode with it. So the clamp is
+               9.0 s, the longest length actually measured to work, not a round number near the
+               edge. */
+            const MAX_CHUNK = Math.round(9.0 * 16000);
+            const lo = Math.max(from + QUIET_WIN, to - span);
+            const hi = Math.min(pcm.length - QUIET_WIN, to + span, from + MAX_CHUNK);
+            let best = to, bestE = Infinity;
+            for (let p2 = lo; p2 <= hi; p2 += QUIET_WIN) {
+              let e = 0;
+              for (let k = 0; k < QUIET_WIN; k++) e += pcm[p2 + k] * pcm[p2 + k];
+              if (e < bestE) { bestE = e; best = p2; }
+            }
+            return best > from + QUIET_WIN ? best : to;
+          };
+          /* A tail shorter than one second is merged into the chunk before it rather than decoded
+             on its own. Measured 2026-12-13: clip 1539 (8.46 s, mean -60 dBFS) hangs the decoder
+             for minutes when the cut leaves a 0.46 s tail, and completes in 1.7 s when the whole
+             8.46 s is one chunk. A short quiet tail is exactly the input a greedy decoder can
+             loop on, and because the decode is synchronous it freezes the page while it does. */
+          const MINTAIL = 16000;                       // 1 s
+          /* ?overlap=<seconds> makes consecutive chunks share audio, and the shared region is
+             decoded twice so a boundary inside a word falls inside something both decodes heard.
+             Measured 2026-12-13: the error at a boundary shows up as insertions (the decoder
+             inventing across a cut), so the point is to give it context on both sides rather than
+             to make the cut perfect.
+
+             MERGE RULE, stated before the run: the running transcript keeps every word it has; a
+             new chunk contributes only the words after the longest suffix of the running transcript
+             that matches a prefix of the new chunk's text (word-normalised, punctuation ignored).
+             The match is capped at half the new text so a short chunk cannot swallow the tail it
+             was meant to extend. NO match means the two decodes disagree about the shared audio:
+             the chunk is appended whole and counted as a merge failure, because appending it whole
+             is the only thing that loses no speech - the count is how the cost is reported. */
+          const OVERLAP = (() => {
+            /* Read from HARNESS, not from self.location: the worker's own URL carries no query string,
+               so the old location-based read could never be set from a harness flag. Measured
+               2026-12-16: ?overlap=0.8 on the bench produced pieces byte-identical to baseline,
+               because the value never reached this line. */
+            try { if (HARNESS.overlap > 0) return HARNESS.overlap; const v = Number(new URLSearchParams((self.location && self.location.search) || '').get('overlap')); return Number.isFinite(v) && v >= 0 ? v : 0; } catch (e) { return 0; }
+          })();
+          const OVERLAP_SAMPLES = Math.round(OVERLAP * 16000);
+          const mWord = (w) => String(w).toLowerCase().replace(/[’']/g, '').replace(/[^\p{L}\p{N}]/gu, '');
+          const merged = [];
+          let joins = 0, noMatch = 0;
+          for (let c0 = 0; c0 < pcm.length; ) {
+            const cap = Math.min(c0 + MAXSEG, pcm.length);
+            let end = cap >= pcm.length ? cap : quietCut(c0, cap);
+            /* A short tail is merged into the chunk before it, but ONLY when the merge keeps the
+               chunk inside the length the wasm actually decodes. Measured 2026-12-16 on clip 1633
+               (9.48 s): the cut lands near 9.0 s, the 0.48 s tail is below MINTAIL, the merge pushes
+               the chunk to 9.48 s, and the decode returns the EMPTY STRING - no trap, so the
+               split-and-retry below never fired and the user got nothing back. The tail now stays
+               its own chunk when merging would cross MAX_CHUNK. */
+            if (pcm.length - end < MINTAIL && pcm.length <= Math.round(9.0 * 16000)) end = pcm.length;
+            const chunk = pcm.subarray(c0, end);
+            const t0 = performance.now();
+            /* The wasm traps on a single call past about 9.3 s of audio (measured: 9.25 s decodes,
+               9.3 s aborts, content-independent), and the engine survives the trap - the same page
+               decodes normally afterwards. The clamp above should keep a chunk under the limit, but
+               a trap here used to fail the whole file. Split and retry instead, twice at most, so
+               the failure mode is "one chunk is decoded in two pieces" rather than "the recording
+               is lost". */
+            let abortRetries = 0, emptyRetries = 0;
+            const decodeSplit = (buf, depth) => {
+              try {
+                const out = asrDecode(buf);
+                /* Silent failure: the decoder can return empty on a chunk it cannot handle without
+                   throwing (measured 2026-12-16, clip 1633 at 9.48 s). An empty transcript is the
+                   worst failure this product can produce, so an empty result on a chunk long enough
+                   to split is retried in halves before it is accepted. */
+                if ((!out || !String(out).trim()) && depth < 2 && buf.length > 16000 * 3) {
+                  const mid = Math.floor(buf.length / 2);
+                  const a = decodeSplit(buf.subarray(0, mid), depth + 1);
+                  const b = decodeSplit(buf.subarray(mid), depth + 1);
+                  const joined = [a, b].filter(t => t && String(t).trim()).join(' ').trim();
+                  if (joined) { emptyRetries++; return joined; }
+                }
+                return out;
+              }
+              catch (e) {
+                if (depth >= 2 || buf.length < 3200) throw e;
+                if (depth === 0) abortRetries++;
+                const mid = Math.floor(buf.length / 2);
+                return (decodeSplit(buf.subarray(0, mid), depth + 1) + ' ' + decodeSplit(buf.subarray(mid), depth + 1)).trim();
+              }
+            };
+            /* FINAL-CHUNK DROP ARM (HARNESS.finaldrop, seconds; 0 = off, shipped behaviour).
+               A final chunk shorter than the threshold is not decoded at all: it is recorded as a
+               dropped piece and contributes nothing to the transcript, so the page shows nothing
+               rather than an invented word. This is the audio-side alternative to a text gate: it
+               never inspects the words, so it cannot be fooled by what the decoder made up.
+               Measured 2026-12-16: the engine invents text for a short final chunk whether it holds
+               silence (0.76 s -> "You") or genuine speech (1.52 s -> "Now let them have hope"), so
+               the choice on such a chunk is fabrication or nothing. */
+            const isFinalChunk = end >= pcm.length;
+            const finalDrop = HARNESS.finaldrop > 0 && isFinalChunk && pieces.length > 0
+              && chunk.length < Math.round(HARNESS.finaldrop * 16000);
+            const text = finalDrop ? '' : decodeSplit(chunk, 0);
+            const ms = performance.now() - t0;
+            if (finalDrop) post('finaldrop', { id, len_s: Math.round(chunk.length / 160) / 100, threshold_s: HARNESS.finaldrop, prev_pieces: pieces.length });
+            const drop = HARNESS.dropnoise && babbleLike && feats && feats.dur_s < 0.6;
+            if (text && !drop) {
+              if (!OVERLAP_SAMPLES || !merged.length) {
+                merged.push(...String(text).split(/\s+/).filter(Boolean));
+              } else {
+                const fresh = String(text).split(/\s+/).filter(Boolean);
+                const cap2 = Math.floor(fresh.length / 2);
+                let k = 0;
+                /* Fuzzy: the largest overlap that agrees on most words rather than all of them.
+                   Exact matching found no match at 11 of 12 joins (measured), because two decodes
+                   of the same audio differ where their left context differs. Tolerating a quarter
+                   of the overlap as mismatches lets the alignment survive one or two different
+                   words at a boundary without letting an unrelated chunk match by accident. */
+                for (let kk = Math.min(cap2, merged.length); kk > 0; kk--) {
+                  let bad = 0;
+                  for (let j = 0; j < kk; j++) { if (mWord(merged[merged.length - kk + j]) !== mWord(fresh[j])) bad++; }
+                  if (bad <= Math.max(1, Math.floor(kk * 0.25))) { k = kk; break; }
+                }
+                joins++;
+                if (k === 0) noMatch++;
+                merged.push(...fresh.slice(k));
+              }
+              pieces.push({ text, t0: (segStart + c0) / 16000, t1: (segStart + c0 + chunk.length) / 16000, ms: Math.round(ms) });
+            }
+            if (HARNESS.dumpsegs) segRows.push(Object.assign({i, text: drop ? '' : text, dropped: drop, babble_like: babbleLike}, feats || {}));
+            if (end >= pcm.length) break;
+            c0 = Math.max(c0 + 1600, end - OVERLAP_SAMPLES);
+          }
+          if (OVERLAP_SAMPLES && merged.length) {
+            /* One merged transcript replaces the per-chunk pieces, so the scorer sees what a person
+               would read rather than the same words twice. */
+            pieces.length = 0;
+            pieces.push({ text: merged.join(' '), t0: segStart / 16000, t1: (segStart + pcm.length) / 16000, ms: 0 });
+          }
+          if (OVERLAP_SAMPLES) post('overlap-merges', { id, joins, no_match: noMatch, words: merged.length });
           const now = performance.now();
           if (now - lastProgress > 2000 || i === segs.length - 1) {
             lastProgress = now;
             post('file-progress', { id, pct: 0.1 + 0.9 * (i + 1) / segs.length, partial: pieces.map(p => p.text).join(' ') });
           }
         }
-        post('file-done', { id, pieces });
+        if (HARNESS.annotstrip) {
+          const removedAll = [];
+          for (const pc of pieces) {
+            const r = stripAnnotations(pc.text);
+            if (r.removed.length) { pc.text = r.text; removedAll.push(...r.removed); }
+          }
+          WORK.annotRemoved = (WORK.annotRemoved || 0) + removedAll.length;
+          if (removedAll.length) post('annot-strip', {id, removed: removedAll, n: removedAll.length, vocab: ANNOT_VOCAB_VERSION});
+        }
+        post('file-done', { id, pieces, segs: HARNESS.dumpsegs ? segRows : null, harness: HARNESS, file_gain: WORK.fileGain || 0, file_peak: WORK.filePeak || 0, abort_retries: typeof abortRetries === 'number' ? abortRetries : 0, empty_retries: typeof emptyRetries === 'number' ? emptyRetries : 0, annot_removed: WORK.annotRemoved || 0 });
+        break;
+      }
+      /* Measurement path for a streaming (online) model. Not wired into the app:
+         ?model=stream is not a product switch, it exists so the streaming route can be
+         measured against the same clip and the same harness as the offline path. */
+      case 'stream-bench': {
+        const dir = '/mdl-stream';
+        if (!asrModule) asrModule = await loadWasmModule('asr');
+        if (!asrModule.FS.analyzePath(dir).exists) asrModule.FS.mkdir(dir);
+        const names = {encoder: 'encoder.onnx', decoder: 'decoder.onnx', joiner: 'joiner.onnx', tokens: 'tokens.txt'};
+        const t0Total = performance.now();
+        const tLoad = performance.now();
+        for (const [k, local] of Object.entries(names)) {
+          const buf = new Uint8Array(await (await fetch(m.urls[k])).arrayBuffer());
+          fsWrite(asrModule, dir + '/' + local, buf);
+        }
+        if (!streamRec) {
+          streamRec = self.VaniAsrGlue.createOnlineRecognizer(asrModule, {
+            featConfig: { sampleRate: 16000, featureDim: 80 },
+            modelConfig: {
+              transducer: { encoder: dir + '/encoder.onnx', decoder: dir + '/decoder.onnx', joiner: dir + '/joiner.onnx' },
+              tokens: dir + '/tokens.txt', numThreads: 1, provider: 'cpu', debug: 0,
+            },
+            decodingMethod: 'greedy_search',
+            ...(m.enablePadding ? {enablePadding: true, enable_padding: true} : {}),
+            /* The glue REPLACES its defaults with whatever object the caller passes
+               (`if (myConfig) recognizerConfig = myConfig`), so a partial object silently
+               zeroes enableEndpoint, the endpoint rules, maxActivePaths and hotwords.
+               m.fullConfig passes the glue's own defaults back with our fields on top. */
+            ...(m.fullConfig ? {
+              maxActivePaths: 4,
+              enableEndpoint: 1,
+              rule1MinTrailingSilence: 2.4,
+              rule2MinTrailingSilence: 1.2,
+              rule3MinUtteranceLength: 20,
+              hotwordsFile: '',
+              hotwordsScore: 1.5,
+              ctcFstDecoderConfig: {graph: '', maxActive: 3000},
+              ruleFsts: '',
+              ruleFars: '',
+            } : {}),
+          });
+        }
+        const loadMs = Math.round(performance.now() - tLoad);
+        const samples = new Float32Array(m.buffer);
+        const stream = streamRec.createStream();
+        const chunk = m.chunk || 1600;  // default 100 ms; m.chunk is a probe only
+        const per = [];
+        let lastText = '';
+        /* Input normalisation stage (probe; the gate does not set m.agc). Rolling one
+           second of chunk statistics, target -20 dBFS RMS, gain clamped to 0..30 dB and
+           smoothed per chunk. It only ever sees audio already handed to the stream, so a
+           realtime caller can run it. */
+        const agcState = m.agc ? {win: [], gain: 1} : null;
+        const agcChunk = (arr, st) => {
+          let peak = 0, sq = 0;
+          for (let i = 0; i < arr.length; i++) { const a = Math.abs(arr[i]); if (a > peak) peak = a; sq += arr[i] * arr[i]; }
+          st.win.push({peak, sq, n: arr.length});
+          if (st.win.length > 10) st.win.shift();
+          let ssum = 0, sn = 0;
+          for (const w of st.win) { ssum += w.sq; sn += w.n; }
+          const rms = sn ? Math.sqrt(ssum / sn) : 0;
+          const want = rms > 1e-6 ? Math.min(31.6, Math.max(1, 0.1 / rms)) : 1;
+          st.gain = st.gain * 0.7 + want * 0.3;
+          const out = new Float32Array(arr.length);
+          for (let i = 0; i < arr.length; i++) { const v = arr[i] * st.gain; out[i] = v > 1 ? 1 : (v < -1 ? -1 : v); }
+          return out;
+        };
+        let decodes = 0;
+        let firstTextDecode = -1;
+        const pacedStart = performance.now();
+        for (let o = 0; o < samples.length; o += chunk) {
+          if (m.pace) {
+            /* feed at realtime: chunk k is due at k*100 ms from the first dispatch */
+            const due = pacedStart + (o / chunk) * 100;
+            const wait = due - performance.now();
+            if (wait > 0) await new Promise(r => setTimeout(r, wait));
+          }
+          const t0 = performance.now();
+          let feed = samples.subarray(o, Math.min(o + chunk, samples.length));
+          if (agcState) feed = agcChunk(feed, agcState);
+          stream.acceptWaveform(16000, feed);
+          /* probe: how many decode calls happen, and which one first produced text. A model
+             that decodes and emits nothing is a different defect from one that is never
+             decoded. */
+          while (streamRec.isReady(stream)) {
+            streamRec.decode(stream);
+            decodes++;
+            if (firstTextDecode < 0) {
+              const probe = (streamRec.getResult(stream) || {}).text || '';
+              if (probe.trim()) firstTextDecode = decodes;
+            }
+          }
+          const r = streamRec.getResult(stream);
+          const ms = performance.now() - t0;
+          const text = (r.text || '').trim();
+          const endpoint = streamRec.isEndpoint(stream);
+          per.push({at_s: Math.round((o + chunk) / 160) / 100, ms: Math.round(ms * 10) / 10, chars: text.length, endpoint, ...(m.collectText ? {text} : {})});
+          if (endpoint) { lastText += ' ' + text; streamRec.reset(stream); }
+        }
+        /* A stream has to be told it is over. The sherpa-onnx reference example feeds
+           0.5 s of zeros after the last real sample and decodes again before reading the
+           final result; without it the last word of a recording is truncated. ON by
+           default on this path (m.tailPad === false turns it off, which is only for the
+           measurement that shows what it recovers). */
+        let tailAdded = null;
+        if (m.tailPad !== false) {
+          const beforeText = (streamRec.getResult(stream) || {}).text || '';
+          const pad = new Float32Array(8000);
+          stream.acceptWaveform(16000, pad);
+          while (streamRec.isReady(stream)) streamRec.decode(stream);
+          const afterText = (streamRec.getResult(stream) || {}).text || '';
+          tailAdded = afterText.length - beforeText.length;
+        }
+        const tEnd = performance.now();
+        const fin = streamRec.getResult(stream);
+        const finalText = (lastText + ' ' + ((fin && fin.text) || '')).trim();
+        stream.free();
+        post('stream-bench-done', {load_ms: loadMs, per, text: finalText, wall_ms: Math.round(tEnd - t0Total), audio_s: samples.length / 16000, decodes, rec_config: {enableEndpoint: streamRec.config.enableEndpoint, rule1MinTrailingSilence: streamRec.config.rule1MinTrailingSilence, hotwordsScore: streamRec.config.hotwordsScore, maxActivePaths: streamRec.config.maxActivePaths}, first_text_decode: firstTextDecode, tail_added_chars: tailAdded, agc_gain: agcState ? Math.round(agcState.gain * 100) / 100 : null});
         break;
       }
       case 'bench': {

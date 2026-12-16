@@ -1,5 +1,5 @@
 /* Vani service worker: cache-first app shell. Models cache in IndexedDB, not here. */
-const CACHE = 'vani-v15';
+const CACHE = 'vani-v17'; /* 2026-12-13: file path decodes whole clips; app.js holds the transcript as a record */
 // Only the app shell precaches. The big binaries (vendor wasm/data, tiny
 // model) used to precache too, which made every first visit download them
 // TWICE: once by this install, once by the page's own engine fetches racing

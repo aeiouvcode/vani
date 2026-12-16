@@ -674,7 +674,26 @@ function createOnlineRecognizer(Module, myConfig) {
     ruleFars: '',
   };
   if (myConfig) {
-    recognizerConfig = myConfig;
+    /* Merge the caller's fields over the defaults. This used to be
+       `recognizerConfig = myConfig`, which replaced the whole object and silently zeroed
+       enableEndpoint, the endpoint rules, maxActivePaths and hotwords for every caller that
+       passed a partial config. */
+    const mc = myConfig.modelConfig || {};
+    recognizerConfig = {
+      ...recognizerConfig,
+      ...myConfig,
+      featConfig: {...featureConfig, ...(myConfig.featConfig || {})},
+      modelConfig: {
+        ...onlineModelConfig,
+        ...mc,
+        transducer: {...onlineTransducerModelConfig, ...(mc.transducer || {})},
+        paraformer: {...onlineParaformerModelConfig, ...(mc.paraformer || {})},
+        zipformer2Ctc: {...onlineZipformer2CtcModelConfig, ...(mc.zipformer2Ctc || {})},
+        nemoCtc: {...onlineNemoCtcModelConfig, ...(mc.nemoCtc || {})},
+        toneCtc: {...onlineToneCtcModelConfig, ...(mc.toneCtc || {})},
+      },
+      ctcFstDecoderConfig: {...recognizerConfig.ctcFstDecoderConfig, ...(myConfig.ctcFstDecoderConfig || {})},
+    };
   }
 
   return new OnlineRecognizer(recognizerConfig, Module);

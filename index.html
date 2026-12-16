@@ -6,7 +6,8 @@
 <title>Vani — on-device voice typing</title>
 <meta name="description" content="Real-time voice transcription that runs entirely on your device. No account, no cloud, nothing leaves your phone.">
 <meta name="theme-color" content="#f6f1e7">
-<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="assets/icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="css/style.css">
 </head>
@@ -48,6 +49,7 @@
       <div id="editor" class="editor" contenteditable="true" spellcheck="false" aria-label="Transcript"></div>
       <div id="partial" class="partial"></div>
     </div>
+    <div id="correctionHint" class="correction-hint hidden" role="status" aria-live="polite"></div>
 
     <div id="micPanel" class="hidden">
   <div class="micpanel-inner">
@@ -80,6 +82,7 @@
   <section id="filesView" class="view hidden">
     <h2 class="viewtitle">Transcribe a recording</h2>
     <p class="lede small">Pick an audio or video file. It is decoded and transcribed entirely on this device.</p>
+    <p id="fileModelHint" class="lede small modelhint">The accurate model pays on recordings: 10 points fewer word errors overall in our tests - 32% to 22% on volunteer speech, the closest public stand-in for a voice memo - and 5-9 points on clips over 9 s. Costs a 141 MB download and about 2.4x decode time, still roughly 10x faster than realtime.</p>
     <button id="pickFileBtn" class="bigbtn" type="button">Choose audio file</button>
     <input id="fileInput" type="file" accept="audio/*,video/*" class="hidden">
     <div id="fileProgress" class="dlprogress hidden">

@@ -1,7 +1,18 @@
 node_modules/
-shots/
-*.log
 
-tests/.cache/
+# streaming model weights: 43.7 MB, fetched at build/run time, never committed
+assets/model/stream/
+assets/model/base/
+assets/model/stream-hf-int8/
+assets/model/stream-hf-fp32/
 
-corpus/
+# measurement-only model, never committed
+assets/model/stream-2023-06-21/
+assets/model/whisper-tiny/
+assets/model/whisper/
+
+# model weights: fetch with scripts/fetch-model.mjs, never commit another copy
+assets/model/tiny/
+
+# generated benchmark audio (rebuild with bench/build.mjs; the manifest pins sha256)
+bench/audio/

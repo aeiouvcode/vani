@@ -62,7 +62,11 @@ const VaniAssets = (() => {
     const fetchImpl = opts.fetch;
     const out = {};
     // parallel: sequential awaits here were the cold-boot tax (H1)
-    await Promise.all(Object.entries(LOCAL_ASSET_PATHS).map(async ([k, p]) => {
+    /* The speech-enhancement module (12.5 MB with its .data) serves the denoise toggle, which is
+       off by default, so with lazySe it is fetched on first use instead of on load. Measured
+       2026-12-16: it is paid by every visitor today, including the ones who never enable denoise. */
+    const seKey = k => k.indexOf('sherpa-onnx-wasm-main-speech-enhancement') === 0;
+    await Promise.all(Object.entries(LOCAL_ASSET_PATHS).filter(([k]) => !(opts.lazySe && seKey(k))).map(async ([k, p]) => {
       out[k] = opts.shellAssets && opts.shellAssets[k] || await fetchChecked(p, fetchImpl);
     }));
     const which = model === 'base' ? 'base' : 'tiny';

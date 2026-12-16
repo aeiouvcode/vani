@@ -123,18 +123,57 @@ window.addEventListener('message', (ev) => {
     assetsResolve();
   }
 });
+/* The speech-enhancement module is 12.5 MB of the first visit and serves the denoise toggle, which is
+   off by default. lazySe (default on; ?lazyse=0 restores the eager fetch for an A/B run) fetches it on
+   first use instead. */
+const LAZY_SE = (() => { try { return new URLSearchParams(location.search).get('lazyse') !== '0'; } catch (e) { return true; } })();
+let seAssetsFetched = false;
+let seAssetsPromise = null;
+function ensureSeAssets() {
+  if (!LAZY_SE || seAssetsFetched) return Promise.resolve();
+  if (seAssetsPromise) return seAssetsPromise;
+  seAssetsPromise = (async () => {
+    const keys = Object.entries(VaniAssets.LOCAL_ASSET_PATHS).filter(([k]) => k.indexOf('sherpa-onnx-wasm-main-speech-enhancement') === 0);
+    const assets = {};
+    await Promise.all(keys.map(async ([k, p]) => { assets[k] = await VaniAssets.fetchChecked(p); }));
+    seAssetsFetched = true;
+    if (worker) worker.postMessage({ type: 'se-assets', assets }, Object.values(assets));
+  })().catch((e) => { seAssetsPromise = null; VaniDiag.warn('speech-enhancement assets failed to load', e, { userVisible: true }); });
+  return seAssetsPromise;
+}
 async function ensureAssets(model) {
   if (workerAssets) return workerAssets;
   if (self.__VANI_ASSETS) { workerAssets = self.__VANI_ASSETS; return workerAssets; }
   if (self.VANI_CFG) { await assetsReady; return workerAssets; }
-  const assets = await VaniAssets.ensureAssets(model, { shellAssets });
+  const assets = await VaniAssets.ensureAssets(model, { shellAssets, lazySe: LAZY_SE });
   shellAssets = Object.fromEntries(Object.entries(assets).filter(([k]) => !k.startsWith('model/')));
   return assets;
 }
 
 /* ---- worker ---- */
+/* ?engine=worker runs the engine in a real DedicatedWorker instead of inline on the page.
+
+   Inline is the default because the hosted build blocks workers, and because every measurement
+   harness in this tree drives the inline channel directly. The worker mode exists because it is
+   the only shape in which a decode that never returns can be bounded: the page stays alive and
+   the worker can be terminated (see armDecodeWatch / recoverEngine). Measured 2026-12-13: the
+   same session decodes in a worker with the same transcript, so the mode is not a different
+   engine, only a different thread. */
+const ENGINE_MODE = (() => {
+  try { return new URLSearchParams(location.search).get('engine') || ''; } catch (e) { return ''; }
+})();
 function ensureWorker() {
   if (worker) return worker;
+  if (ENGINE_MODE === 'worker' && typeof Worker === 'function') {
+    try {
+      worker = new Worker('/engine-worker.js');
+      wireWorkerMessages();
+      return worker;
+    } catch (e) {
+      worker = null;   // fall through to the inline engine rather than failing the app
+      VaniDiag.warn('worker engine unavailable, using the inline engine', e);
+    }
+  }
   if (self.__VANI_ENGINE_CHAN) {
     // inline engine: hosted Files block real workers (CSP); the engine bundle
     // runs on this page and exposes an EventTarget channel.
@@ -165,11 +204,22 @@ function wireWorkerMessages() {
     switch (m.type) {
       case 'model-progress': {
         els.dlProgress.classList.remove('hidden');
-        els.dlFill.style.width = Math.round(m.pct * 100) + '%';
-        els.dlText.textContent = `Loading speech model — ${m.file} ${Math.round(m.pct * 100)}%`;
+        if (m.pct == null) {
+          /* no trustworthy total (a compressed body): count bytes, never a fake percentage */
+          els.dlFill.style.width = '100%';
+          els.dlText.textContent = m.bytes ? `Loading speech model — ${m.file} ${(m.bytes / 1048576).toFixed(1)} MB` : `Loading speech model — ${m.file}`;
+        } else {
+          els.dlFill.style.width = Math.round(m.pct * 100) + '%';
+          els.dlText.textContent = `Loading speech model — ${m.file} ${Math.round(m.pct * 100)}%`;
+        }
         break;
       }
       case 'ready': {
+        /* Discovery, not a default change: say what the accurate model buys and costs at the
+           moment someone is about to transcribe a recording, and hide it once they are on it.
+           Numbers from docs/FINDINGS-2026-12-12.md: FLEURS clean 29.81% -> 21.01% and AMI
+           real capture 38.07% -> 32.51% on clips over 9 s, same config, tiny vs base. */
+        syncModelHint();
         setStarting(false);
         engineReady = true;
         latency.openToReadyMs = Math.round(performance.now()); latencyPersist();
@@ -185,6 +235,7 @@ function wireWorkerMessages() {
         break;
       }
       case 'partial': {
+        armLiveStallWatch();
         if (capturing && !latency._firstPartialSeen && latency._tapAt != null) {
           latency._firstPartialSeen = true;
           latency.tapToFirstWordMs = Math.round(performance.now() - latency._tapAt);
@@ -194,6 +245,7 @@ function wireWorkerMessages() {
         break;
       }
       case 'final': {
+        armLiveStallWatch();
         if (capturing && !latency._firstFinalSeen && latency._tapAt != null) {
           latency._firstFinalSeen = true;
           latency.tapToFirstFinalMs = Math.round(performance.now() - latency._tapAt);
@@ -221,8 +273,35 @@ function wireWorkerMessages() {
         refinePending = m.pending || 0;
         updateEngineInfo();
         break;
+      case 'no-transcript': {
+        /* A session that produced no words must SAY SO. Silence reported as success is the defect:
+           the person cannot tell an empty recording from a broken engine, and an empty transcript
+           with no message reads as "it heard nothing" even when the audio was there. The reason is
+           shown in plain words and left on screen until the next capture. */
+        /* Say what the app KNOWS, not what it infers. "The recording was too quiet" was a cause
+           claim behind a guard that rejects 45% of real speech frames (measured 2026-12-14), so it
+           was confidently wrong in the most common failure case. The sentence below is true
+           whichever side failed; the specific reason stays in VaniDiag, and the only hint offered
+           is advice ("closer to the mic"), which cannot be wrong about the cause. */
+        const advice = (m.reason === 'below-rms-guard' || m.reason === 'repetition-discarded') ? ' Try again a little closer to the mic.' : ' Try again.';
+        els.partial.textContent = "We couldn't make out any speech in that recording." + advice;
+        toast("We couldn't make out any speech in that recording." + advice, 4200);
+        VaniDiag.warn('no transcript', m);
+        break;
+      }
+      case 'session-refined': {
+        /* The streaming branch's own transcript is missing its opening, so the offline decode
+           of the whole buffer replaces the transcript before it is saved. */
+        transcript.text = postProcess(m.text);
+        renderTranscript();
+        sessionSegments.length = 0;
+        sessionSegments.push({ text: m.text, t: m.audio_s, segId: 'session' });
+        break;
+      }
       case 'live-stopped': {
+        clearDecodeWatch();
         capturing = false;
+        setTakeState(false);
         els.micBtn.classList.remove('active');
         els.levelFill.style.width = '0%';
         onCaptureDone(m.buffer, m.timing);
@@ -236,12 +315,14 @@ function wireWorkerMessages() {
         break;
       }
       case 'file-done': {
+        clearDecodeWatch();
         const job = fileJobs[m.id];
         if (!job) break;
         delete fileJobs[m.id];
         els.fileProgress.classList.add('hidden');
         els.fileResult.classList.remove('hidden');
         const text = postProcess(m.pieces.map(p => p.text).join(' '));
+        fileTranscript.text = text;
         els.fileEditor.textContent = text;
         saveFileRecording(job.name, job.buffer, text, m.pieces);
         break;
@@ -271,6 +352,11 @@ function wireWorkerMessages() {
         if (m.status === 'unavailable') els.denoiseToggle.checked = false;
         updateEngineInfo();
         break;
+      case 'se-assets-needed': {
+        /* the engine wants the speech-enhancement bytes before it can build the denoiser */
+        ensureSeAssets();
+        break;
+      }
       case 'denoise-ready':
         denoiseWarm = true;
         updateEngineInfo();
@@ -283,6 +369,10 @@ function wireWorkerMessages() {
         break;
       case 'error': {
         if (m.during === 'init') { showStartFailure(m.message); break; }
+        /* A model asset that will not load is not a passing engine error: the person
+           needs the reason and a way to retry, so it gets the setup panel and not a
+           4.2 s toast. The fetch names the file and why it was refused. */
+        if (/^model (file|manifest)\b/.test(m.message || '')) { showStartFailure(m.message); break; }
         toast('Engine error: ' + m.message, 4200);
         els.dlText.textContent = 'Something went wrong. ' + m.message;
         break;
@@ -301,20 +391,36 @@ function postProcess(text) {
    swap its draft in place. */
 const refineSpans = new Map();
 let refineState = null, refinePending = 0;
+let engineText = '';
+/* ---- the transcript is a record, not a DOM node ----
+   `transcript.text` is the words. The editor renders them; it is never the source. Engine
+   finals and the person's own edits write here, and copy, share and the saved recording read
+   here, so a display-time view (a collapsed run, a re-applied dictionary, anything that only
+   changes what is on screen) cannot change what leaves the page. Added 2026-12-13, the
+   precondition for ever re-enabling a display-time view: copy and share used to read
+   els.editor.textContent. */
+const transcript = { text: '' };
+const transcriptText = () => transcript.text;
+function renderTranscript() { els.editor.textContent = transcript.text; syncDockActions(); }
+function setTranscriptText(t) { transcript.text = t || ''; renderTranscript(); }
+function noteEngineText() { engineText = transcript.text; }
 function appendToEditor(text, segId) {
   const t = postProcess(text);
   if (!t) return;
-  const cur = els.editor.textContent;
+  const cur = transcript.text;
   const start = cur ? cur.replace(/\s+$/, '').length + 1 : 0;
-  els.editor.textContent = cur ? cur.replace(/\s+$/, '') + ' ' + t : t;
+  transcript.text = cur ? cur.replace(/\s+$/, '') + ' ' + t : t;
+  renderTranscript();
   if (segId != null) refineSpans.set(segId, { start, end: start + t.length });
+  noteEngineText();
 }
 function applyRefined(segId, rawText) {
   const span = refineSpans.get(segId);
   if (!span) return;  // editor was cleared or the draft was never tracked
   const t = postProcess(rawText);
-  const cur = els.editor.textContent;
-  els.editor.textContent = cur.slice(0, span.start) + t + cur.slice(span.end);
+  const cur = transcript.text;
+  transcript.text = cur.slice(0, span.start) + t + cur.slice(span.end);
+  renderTranscript();
   const delta = t.length - (span.end - span.start);
   span.end += delta;
   for (const s of refineSpans.values()) {
@@ -370,6 +476,65 @@ function setStarting(on) {
   document.querySelectorAll('.modelcard').forEach(c => { c.disabled = on; });
   els.setup.setAttribute('aria-busy', String(on));
 }
+/* A decode that never returns must not leave the app dead.
+
+   The engine decodes synchronously, so a decoder loop freezes whatever thread it runs on. When the
+   engine runs in a worker (engine-worker.js) the page stays alive and the worker can be killed on a
+   deadline; when it runs inline there is nothing to kill and this path is not armed, so the inline
+   build degrades honestly rather than pretending to recover.
+
+   Measured 2026-12-13: clip 1539 (8.46 s) hung the whole-clip decoder for minutes on a 0.46 s tail.
+   That trigger is fixed by merging short tails, but the class is not, which is why the app needs a
+   bound of its own rather than trusting the input shapes.
+
+   The deadline scales with the audio because the decode does: the file path runs at about 12x
+   realtime, so twice realtime plus a fixed margin leaves a legitimately long file alone and still
+   catches a hang. ?decodedeadline=<ms> overrides it, for the gate only. */
+let DECODE_DEADLINE_OVERRIDE = (() => {
+  try { const v = Number(new URLSearchParams(location.search).get('decodedeadline')); return Number.isFinite(v) && v > 0 ? v : 0; } catch (e) { return 0; }
+})();
+let decodeWatch = null;
+function clearDecodeWatch() { if (decodeWatch) { clearTimeout(decodeWatch); decodeWatch = null; } }
+function decodeDeadlineMs(audioSeconds) {
+  if (DECODE_DEADLINE_OVERRIDE) return DECODE_DEADLINE_OVERRIDE;
+  return Math.max(20000, Math.round((audioSeconds || 0) * 1000 * 2 + 15000));
+}
+/* Armed only when the engine can actually be terminated. */
+function armDecodeWatch(what, audioSeconds) {
+  clearDecodeWatch();
+  if (!worker || typeof worker.terminate !== 'function') return;
+  const ms = decodeDeadlineMs(audioSeconds);
+  decodeWatch = setTimeout(() => { decodeWatch = null; recoverEngine(what + ' did not finish', ms); }, ms);
+}
+/* The live path has no single reply to wait for: a take produces partials and finals while the
+   person speaks, and a hang shows up as silence from the engine rather than as a missing answer.
+   So the live deadline is re-armed on every message the engine does produce, and expires only when
+   the engine has said nothing at all for LIVE_STALL_MS while a take is open. */
+const LIVE_STALL_MS = DECODE_DEADLINE_OVERRIDE || 15000;   // the override is for the gate
+function armLiveStallWatch() {
+  clearDecodeWatch();
+  if (!capturing) return;
+  if (!worker || typeof worker.terminate !== 'function') return;   // inline: nothing to terminate
+  decodeWatch = setTimeout(() => { decodeWatch = null; recoverEngine('The engine stopped responding during that take', LIVE_STALL_MS); }, LIVE_STALL_MS);
+}
+function recoverEngine(reason, ms) {
+  clearDecodeWatch();
+  capturing = false;
+  if (worker && typeof worker.terminate === 'function') { try { worker.terminate(); } catch (e) { /* already gone */ } }
+  worker = null;
+  engineReady = false;
+  /* The model bytes were transferred to the worker that just died, so the cached object holds
+     detached buffers. Drop the model part of the cache and let ensureAssets fetch it again (the
+     browser's HTTP cache serves it) - a restart that posts detached bytes fails at init, which
+     would look like the retry itself being broken. */
+  workerAssets = null;
+  shellAssets = null;   // the wasm bytes were transferred too, so the shell cache is detached as well
+  VaniDiag.warn('engine recovered: ' + reason, null, { userVisible: true });
+  const took = ms ? (ms < 1000 ? ms + ' ms' : Math.round(ms / 1000) + ' s') : '';
+  showStartFailure(reason + (took ? ' (no answer in ' + took + ')' : '') + '.');
+}
+self.__VANI_APP_TEST = {recoverEngine, armDecodeWatch, clearDecodeWatch, setDeadline: (ms) => { DECODE_DEADLINE_OVERRIDE = ms; }, state: () => ({engineReady, hasWorker: !!worker, canTerminate: !!(worker && typeof worker.terminate === 'function')})};
+
 function showStartFailure(message) {
   setStarting(false);
   engineReady = false;
@@ -419,6 +584,12 @@ function showMicPanel(errName) {
 }
 function hideMicPanel() { const p = $('micPanel'); if (p) p.classList.add('hidden'); }
 
+function setTakeState(on) {
+  const hint = document.querySelector('.mic-hint');
+  if (!hint) return;
+  hint.textContent = on ? 'recording · release to save, slide away to cancel' : 'hold to talk';
+  hint.classList.toggle('recording', !!on);
+}
 async function startCapture() {
   if (!engineReady || capturing) return;
   latency._tapAt = performance.now();
@@ -441,6 +612,7 @@ async function startCapture() {
   }
   hideMicPanel();
   capturing = true;
+  setTakeState(true);
   sessionSegments = [];
   els.micBtn.classList.add('active');
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -472,6 +644,7 @@ async function startCapture() {
     workletNode = sp;
   }
   worker.postMessage({ type: 'live-start' });
+  armLiveStallWatch();
 }
 
 function stopCapture() {
@@ -480,12 +653,22 @@ function stopCapture() {
   if (workletNode) { workletNode.disconnect(); workletNode = null; }
   if (audioCtx) { audioCtx.close(); audioCtx = null; }
   if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
+  armDecodeWatch('Finishing that take', 30);   // a take's finalisation is one segment's worth of audio at most
   worker.postMessage({ type: 'live-stop' });
 }
 
 els.micBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); startCapture(); });
-['pointerup', 'pointercancel', 'pointerleave'].forEach(ev =>
+['pointerup', 'pointercancel'].forEach(ev =>
   els.micBtn.addEventListener(ev, () => stopCapture()));
+/* Sliding off cancels a take, but only when the pointer is well outside the button: ending on
+   the first pixel past the edge is how a take dies when a target shifts under a finger. */
+const SLIDE_OFF_PX = 40;
+els.micBtn.addEventListener('pointermove', (e) => {
+  if (!capturing) return;
+  const r = els.micBtn.getBoundingClientRect();
+  const out = Math.max(r.left - e.clientX, e.clientX - r.right, r.top - e.clientY, e.clientY - r.bottom);
+  if (out > SLIDE_OFF_PX) stopCapture();
+});
 window.addEventListener('keydown', (e) => {
   if (e.code === 'Space' && !e.repeat && document.activeElement !== els.editor && engineReady) { e.preventDefault(); startCapture(); }
 });
@@ -494,7 +677,7 @@ window.addEventListener('keyup', (e) => {
 });
 
 async function onCaptureDone(wavBuffer16k, timing) {
-  const text = els.editor.textContent.trim();
+  const text = transcriptText().trim();
   if (!text && !wavBuffer16k.byteLength) return;
   const samples = new Float32Array(wavBuffer16k);
   const wav = floatToWav(samples, 16000);
@@ -519,11 +702,11 @@ async function onCaptureDone(wavBuffer16k, timing) {
 
 /* ---- editor actions ---- */
 els.copyBtn.addEventListener('click', async () => {
-  await navigator.clipboard.writeText(els.editor.textContent);
+  await navigator.clipboard.writeText(transcriptText());
   toast('Copied');
 });
 els.shareBtn.addEventListener('click', async () => {
-  const t = els.editor.textContent;
+  const t = transcriptText();
   if (navigator.share) {
     try { await navigator.share({ text: t }); return; }
     catch (e) {
@@ -536,10 +719,103 @@ els.shareBtn.addEventListener('click', async () => {
 });
 const micEnableBtn = $('micEnableBtn');
 if (micEnableBtn) micEnableBtn.addEventListener('click', () => startCapture());
-els.clearBtn.addEventListener('click', () => { els.editor.textContent = ''; els.partial.textContent = ''; refineSpans.clear(); });
+function syncDockActions() {
+  const has = transcript.text.trim().length > 0;
+  [els.copyBtn, els.shareBtn, els.clearBtn].forEach(b => b.classList.toggle('hidden', !has));
+}
+els.clearBtn.addEventListener('click', () => { transcript.text = ''; els.editor.textContent = ''; els.partial.textContent = ''; refineSpans.clear(); engineText = ''; renderCorrectionHints(); syncDockActions(); });
+
+/* ---- learn from an edit ----
+   The dictionary only ever learns what a person types into it, so the corrections people
+   actually make - their own names, their jargon - are thrown away. Diff the edited text
+   against what the engine produced, and offer one tap to keep the pair. */
+const dismissedPairs = new Set();
+const tokens = s => (s || '').split(/\s+/).filter(Boolean);
+function substitutionPairs(before, after) {
+  const a = tokens(before), b = tokens(after);
+  const n = a.length, m = b.length;
+  if (!n || !m) return [];
+  const eq = (x, y) => x.toLowerCase() === y.toLowerCase();
+  const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = 1; i <= n; i++) dp[i][0] = i;
+  for (let j = 1; j <= m; j++) dp[0][j] = j;
+  for (let i = 1; i <= n; i++) for (let j = 1; j <= m; j++)
+    dp[i][j] = Math.min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + (eq(a[i - 1], b[j - 1]) ? 0 : 1));
+  const out = [];
+  let i = n, j = m;
+  while (i > 0 || j > 0) {
+    const diag = i > 0 && j > 0 ? dp[i - 1][j - 1] + (eq(a[i - 1], b[j - 1]) ? 0 : 1) : Infinity;
+    const up = i > 0 ? dp[i - 1][j] + 1 : Infinity;
+    const left = j > 0 ? dp[i][j - 1] + 1 : Infinity;
+    if (diag <= up && diag <= left) {
+      if (!eq(a[i - 1], b[j - 1])) out.push({ from: a[i - 1], to: b[j - 1] });
+      i--; j--;
+    } else if (up <= left) { i--; } else { j--; }
+  }
+  const clean = w => w.replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, '');
+  const known = new Set(VaniDict.load().map(x => x.from.toLowerCase()));
+  return out
+    .map(p => ({ from: clean(p.from), to: clean(p.to) }))
+    .filter(p => p.from && p.to && p.from.toLowerCase() !== p.to.toLowerCase())
+    .filter(p => !known.has(p.from.toLowerCase()))
+    .filter(p => !dismissedPairs.has(p.from.toLowerCase() + '>' + p.to.toLowerCase()));
+}
+function renderCorrectionHints() {
+  const box = document.getElementById('correctionHint');
+  if (!box) return;
+  const pairs = engineText && transcript.text !== engineText ? substitutionPairs(engineText, transcript.text) : [];
+  if (!pairs.length) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+  const p = pairs[0];
+  box.innerHTML = '';
+  const line = document.createElement('span');
+  line.className = 'pairs';
+  line.append('Heard ');
+  const f = document.createElement('b'); f.textContent = p.from; line.append(f);
+  line.append(' - keep it as ');
+  const to = document.createElement('b'); to.textContent = p.to; line.append(to);
+  line.append('?');
+  const keep = document.createElement('button'); keep.className = 'textbtn'; keep.type = 'button'; keep.textContent = 'Always';
+  const skip = document.createElement('button'); skip.className = 'textbtn'; skip.type = 'button'; skip.textContent = 'Not now';
+  keep.addEventListener('click', () => {
+    VaniDict.add(p.from, p.to);
+    transcript.text = VaniDict.apply(transcript.text);
+    renderTranscript();
+    noteEngineText();
+    toast(`Will always write \u201c${p.to}\u201d for \u201c${p.from}\u201d`);
+    renderCorrectionHints();
+  });
+  skip.addEventListener('click', () => { dismissedPairs.add(p.from.toLowerCase() + '>' + p.to.toLowerCase()); renderCorrectionHints(); });
+  box.append(line, keep, skip);
+  box.classList.remove('hidden');
+}
+let correctionTimer = null;
+els.editor.addEventListener('input', () => {
+  /* a person typing is authoritative: their edit becomes the record */
+  transcript.text = els.editor.textContent;
+  clearTimeout(correctionTimer);
+  correctionTimer = setTimeout(() => { renderCorrectionHints(); syncDockActions(); }, 600);
+});
 
 /* ---- file transcription ---- */
 const fileJobs = {};
+/* the File view's transcript, held the same way as the main one */
+const fileTranscript = { text: '' };
+/* Discovery line on the File view: visible while the fast model is active, hidden once the
+   person is on the accurate one. Driven by the pill text so it cannot drift from the real
+   engine state (a one-shot toggle on 'ready' ran before the pill updated - caught by
+   screenshotting the base-model case). */
+function syncModelHint() {
+  const hint = document.getElementById('fileModelHint');
+  const pill = document.getElementById('modelPill');
+  if (!hint || !pill) return;
+  hint.classList.toggle('hidden', (pill.textContent || '').trim() === 'accurate');
+}
+{
+  const pill = document.getElementById('modelPill');
+  if (pill && typeof MutationObserver === 'function') new MutationObserver(syncModelHint).observe(pill, {childList: true, characterData: true, subtree: true});
+  syncModelHint();
+}
+
 els.pickFileBtn.addEventListener('click', () => els.fileInput.click());
 els.fileInput.addEventListener('change', async () => {
   const f = els.fileInput.files[0];
@@ -563,6 +839,7 @@ els.fileInput.addEventListener('change', async () => {
     const pcm = rendered.getChannelData(0);
     const id = ++fileSeq;
     fileJobs[id] = { name: f.name, buffer: floatToWav(pcm, 16000) };
+    armDecodeWatch('Transcribing that file', dur);
     ensureWorker().postMessage(
       { type: 'transcribe-buffer', id, buffer: pcm.buffer, denoise: els.denoiseToggle.checked },
       [pcm.buffer]);
@@ -573,7 +850,7 @@ els.fileInput.addEventListener('change', async () => {
   els.fileInput.value = '';
 });
 els.fileCopyBtn.addEventListener('click', async () => {
-  await navigator.clipboard.writeText(els.fileEditor.textContent);
+  await navigator.clipboard.writeText(fileTranscript.text);
   toast('Copied');
 });
 
@@ -622,6 +899,12 @@ async function renderRecordings() {
     const sub = document.createElement('div'); sub.className = 'rec-sub';
     sub.textContent = `${(r.duration || 0).toFixed(1)}s · ${new Date(r.created).toLocaleDateString()}`;
     meta.appendChild(nm); meta.appendChild(sub);
+    /* the words, not just a timestamp: thirty takes with no preview are unreadable */
+    const prev = document.createElement('div');
+    prev.className = 'rec-preview';
+    const words = (r.transcript || '').replace(/\s+/g, ' ').trim();
+    prev.textContent = words ? words.slice(0, 90) : 'no words in this one';
+    meta.appendChild(prev);
     meta.style.cursor = 'pointer';
     meta.title = 'Open transcript';
     meta.addEventListener('click', () => openRecording(r));
@@ -634,7 +917,8 @@ async function renderRecordings() {
 }
 function openRecording(r) {
   document.querySelector('.tab[data-view="transcriptView"]').click();
-  els.editor.textContent = r.transcript || '';
+  setTranscriptText(r.transcript || '');
+  noteEngineText();
   els.editorWrap.classList.remove('hidden');
   els.micDock.classList.remove('hidden');
   els.setup.classList.add('hidden');
@@ -672,10 +956,11 @@ els.refineToggle.addEventListener('change', () => {
   if (worker) worker.postMessage({ type: 'set-refine', on: els.refineToggle.checked });
 });
 els.denoiseToggle.checked = localStorage.getItem('vani-denoise') === 'on';
-els.denoiseToggle.addEventListener('change', () => {
+els.denoiseToggle.addEventListener('change', async () => {
   try { localStorage.setItem('vani-denoise', els.denoiseToggle.checked ? 'on' : 'off'); }
   catch (e) { VaniDiag.warn('denoise choice could not be saved', e); }
   denoiseWarm = els.denoiseToggle.checked && denoiseWarm;
+  if (els.denoiseToggle.checked) await ensureSeAssets();   // 12.5 MB, paid only by people who use denoise
   if (worker) worker.postMessage({ type: 'set-denoise', on: els.denoiseToggle.checked });
   updateEngineInfo();
 });
@@ -730,7 +1015,19 @@ VaniStore.onDegraded = (why) => {
 
 /* ---- boot ---- */
 if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch((e) => VaniDiag.warn('persistent-storage request failed; the browser may evict local data', e));
-startEngine();
+/* First-visit cost. The page downloads the model weights and the wasm (about 79 MB) on LOAD today,
+   before the user has asked for anything. With lazymodel=1 the load starts on the first user gesture
+   instead, so the page is interactive immediately and the download is paid when someone actually
+   transcribes. Both arms are measured by scripts/measure-first-load.mjs. */
+const LAZY_MODEL = (() => { try { return new URLSearchParams(location.search).get('lazymodel') === '1'; } catch (e) { return false; } })();
+if (LAZY_MODEL) {
+  window.addEventListener('pointerdown', function once() {
+    window.removeEventListener('pointerdown', once, true);
+    startEngine();
+  }, true);
+} else {
+  startEngine();
+}
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch((e) => VaniDiag.warn('offline support failed to install (service worker)', e, { userVisible: true }));
 }
