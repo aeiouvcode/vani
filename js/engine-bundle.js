@@ -3037,6 +3037,7 @@ const HARNESS = (() => {
        twice, on the same build. Inventing speech is worse than losing it, so the lever stays available
        and off until the silence case is closed. */
     vadnorm: num('vadnorm', 0),
+    tailsilence: num('tailsilence', 1),
     /* SHIPPED: a final chunk shorter than 1.7 s is not decoded (2026-12-16). Measured three ways:
        60 real clips 15.3% -> 14.1% with 10 clips better and 0 worse; the constructed negative fixture
        (a genuine 1.52 s "were hurt" that the engine turned into "Now let them have hope") stops
@@ -4076,7 +4077,25 @@ function finishSegment(samples, startIdx) {
       return;
     }
   }
-  let pcm = samples;
+  /* TRIM TRAILING SILENCE before the decode (HARNESS.tailsilence, default on). Measured 2026-12-17: a
+     segment that ends in silence makes the decoder invent words for it - the same defect the file path
+     fixed with its final-chunk rule. Floor: 30 dB below the segment's own peak, with an absolute floor of
+     -60 dBFS, and 150 ms of margin kept past the last frame that clears it, so real room tone (the quiet
+     parts of the 25 real clips sit between -86 and -42 dBFS) is trimmed while a decaying word is not. */
+  if (HARNESS.tailsilence && pcm && pcm.length > 3200) {
+    let pk = 0;
+    for (let i = 0; i < pcm.length; i++) { const a = pcm[i] < 0 ? -pcm[i] : pcm[i]; if (a > pk) pk = a; }
+    const floor = Math.max(pk * 0.0316, 0.001);
+    const FR = 1600;
+    let lastLoudEnd = 0;
+    for (let o = 0; o + FR <= pcm.length; o += FR) {
+      let acc = 0;
+      for (let k = 0; k < FR; k++) acc += pcm[o + k] * pcm[o + k];
+      if (Math.sqrt(acc / FR) >= floor) lastLoudEnd = o + FR;
+    }
+    const end = Math.min(pcm.length, lastLoudEnd + 2400);
+    if (end > 1600 && end < pcm.length) pcm = pcm.subarray(0, end);
+  }
   if (PREROLL_SAMPLES > 0 && Number.isFinite(startIdx) && startIdx > 0) {
     let want = Math.min(PREROLL_SAMPLES, Math.floor(startIdx));
     if (HARNESS.prerollauto) {
