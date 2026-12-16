@@ -611,8 +611,14 @@ function setTakeState(on) {
   hint.textContent = on ? 'recording · release to save, slide away to cancel' : 'hold to talk';
   hint.classList.toggle('recording', !!on);
 }
+/* A tap on "Hold to talk" is the gesture people actually make, and it used to leave an empty
+   editor with no message. Measured 2026-12-16 by driving the live page: a click (no hold) produced
+   nothing at all, so the page said neither "I heard you" nor "I did not". */
+let captureStartedAt = 0, captureTextBefore = '';
 async function startCapture() {
   if (!engineReady || capturing) return;
+  captureStartedAt = Date.now();
+  captureTextBefore = transcriptText();
   latency._tapAt = performance.now();
   latency._firstPartialSeen = false;
   latency._firstFinalSeen = false;
@@ -676,6 +682,17 @@ function stopCapture() {
   if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
   armDecodeWatch('Finishing that take', 30);   // a take's finalisation is one segment's worth of audio at most
   worker.postMessage({ type: 'live-stop' });
+  /* Say something when a take produced nothing. A press shorter than a word cannot contain speech,
+     so this is the tap case, and it is answered in words a person can act on rather than silence. */
+  const heldMs = captureStartedAt ? Date.now() - captureStartedAt : 0;
+  if (heldMs < 350) {
+    const before = String(captureTextBefore || '').trim();
+    setTimeout(() => {
+      if (String(transcriptText() || '').trim() === before) {
+        toast('No speech detected - hold the button while you talk.', 5200);
+      }
+    }, 1400);
+  }
 }
 
 els.micBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); startCapture(); });
