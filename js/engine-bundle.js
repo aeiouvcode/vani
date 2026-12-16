@@ -3754,7 +3754,11 @@ function liveFeed(chunk) {
     }
     while (!vad.isEmpty()) {
       const seg = vad.front(); vad.pop();
-      finishSegment(seg.samples, seg.start);
+      /* A flushed segment may carry no start index. Without one the raw-audio guard cannot verify it,
+         and an unverifiable segment is exactly where an invented sentence came from (2026-12-17), so
+         the position is derived from the capture instead of left undefined. */
+      const st = Number.isFinite(seg.start) ? seg.start : Math.max(0, captureLen - (seg.samples ? seg.samples.length : 0));
+      finishSegment(seg.samples, st);
       inSpeech = false; speechLen = 0;
     }
     /* knob only: close a segment that has grown past the cap, so the partial re-decode
@@ -4200,7 +4204,11 @@ function finishSegment(samples, startIdx) {
 function liveStop() {
   if (vad) {
     vad.flush();
-    while (!vad.isEmpty()) { const seg = vad.front(); vad.pop(); finishSegment(seg.samples, seg.start); }
+    while (!vad.isEmpty()) {
+      const seg = vad.front(); vad.pop();
+      const st = Number.isFinite(seg.start) ? seg.start : Math.max(0, captureLen - (seg.samples ? seg.samples.length : 0));
+      finishSegment(seg.samples, st);
+    }
     vad.reset();
   }
   inSpeech = false; speechLen = 0; livePending = []; livePendingLen = 0;
