@@ -4082,6 +4082,9 @@ function finishSegment(samples, startIdx) {
      fixed with its final-chunk rule. Floor: 30 dB below the segment's own peak, with an absolute floor of
      -60 dBFS, and 150 ms of margin kept past the last frame that clears it, so real room tone (the quiet
      parts of the 25 real clips sit between -86 and -42 dBFS) is trimmed while a decaying word is not. */
+  /* pcm has no other declaration in this function; it used to be created only by the preroll branch
+     below, which made every read of it a ReferenceError. Declare it here from the segment's own samples. */
+  let pcm = samples;
   if (HARNESS.tailsilence && pcm && pcm.length > 3200) {
     let pk = 0;
     for (let i = 0; i < pcm.length; i++) { const a = pcm[i] < 0 ? -pcm[i] : pcm[i]; if (a > pk) pk = a; }
@@ -4094,7 +4097,7 @@ function finishSegment(samples, startIdx) {
       if (Math.sqrt(acc / FR) >= floor) lastLoudEnd = o + FR;
     }
     const end = Math.min(pcm.length, lastLoudEnd + 2400);
-    if (end > 1600 && end < pcm.length) pcm = pcm.subarray(0, end);
+    if (end > 1600 && end < pcm.length) { pcm = pcm.subarray(0, end); samples = pcm; }
   }
   if (PREROLL_SAMPLES > 0 && Number.isFinite(startIdx) && startIdx > 0) {
     let want = Math.min(PREROLL_SAMPLES, Math.floor(startIdx));
