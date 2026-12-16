@@ -3697,6 +3697,7 @@ function concat(chunks, len) {
   return out;
 }
 
+let liveVadPeak = 0;
 function liveFeed(chunk) {
   captureChunks.push(chunk); captureLen += chunk.length;
   livePending.push(chunk); livePendingLen += chunk.length;
@@ -3706,7 +3707,23 @@ function liveFeed(chunk) {
     const rest = buf.subarray(VAD_WIN);
     livePending = rest.length ? [rest] : [];
     livePendingLen = rest.length;
-    vad.acceptWaveform(win);
+    /* LEVEL-NORMALISED VAD INPUT (2026-12-17). Measured: after a passage at peak 1.00 the VAD returned
+       "no speech" for 8 s while the window peaks were 0.08-0.14 - the same levels it had been calling
+       speech at 100% six seconds earlier. So its decisions depend on the absolute level of what came
+       before it, which a speech/non-speech classifier should not. The VAD is fed a scaled copy held
+       near a fixed target, while the decoder still gets the raw audio: speechPush and the segment
+       decode below use the untouched window and the raw capture buffer. */
+    let pkWin = 0;
+    for (let i = 0; i < win.length; i++) { const a = win[i] < 0 ? -win[i] : win[i]; if (a > pkWin) pkWin = a; }
+    liveVadPeak = Math.max(pkWin, liveVadPeak * 0.99);
+    const vg = Math.max(0.05, Math.min(8, 0.1 / Math.max(liveVadPeak, 1e-4)));
+    if (Math.abs(vg - 1) > 0.02) {
+      const scaled = new Float32Array(win.length);
+      for (let i = 0; i < win.length; i++) scaled[i] = win[i] * vg;
+      vad.acceptWaveform(scaled);
+    } else {
+      vad.acceptWaveform(win);
+    }
     const detected = vad.isDetected();
     /* Measurement only: the VAD's own decision and the window's peak, per 32 ms window, so a segmenter
        that goes deaf after a loud passage can be seen doing it instead of inferred from the segment
@@ -4163,6 +4180,7 @@ function liveStop() {
   const timing = { decodeMs: Math.round(liveTiming.decodeMs), audioMs: Math.round(liveTiming.audioMs) };
   captureChunks = []; captureLen = 0; liveTiming = { decodeMs: 0, audioMs: 0 };
   liveActive = false;
+  liveVadPeak = 0;
   if (HARNESS.livedump) { post('live-segs', { segs: liveSegRows.slice(), audio_s: Math.round(audio.length) / 16000 }); liveSegRows.length = 0; }
   return { audio, timing };
 }
