@@ -3038,6 +3038,9 @@ const HARNESS = (() => {
        and off until the silence case is closed. */
     vadnorm: num('vadnorm', 0),
     tailsilence: num('tailsilence', 1),
+    /* ?segdump=1 posts each decoded segment's PCM as int16 base64, so the audio the live path actually
+       feeds the decoder can be compared with the file path on the same clip. An instrument, not a fix. */
+    segdump: num('segdump', 0),
     /* SHIPPED: a final chunk shorter than 1.7 s is not decoded (2026-12-16). Measured three ways:
        60 real clips 15.3% -> 14.1% with 10 clips better and 0 worse; the constructed negative fixture
        (a genuine 1.52 s "were hurt" that the engine turned into "Now let them have hope") stops
@@ -4098,6 +4101,13 @@ function finishSegment(samples, startIdx) {
     }
     const end = Math.min(pcm.length, lastLoudEnd + 2400);
     if (end > 1600 && end < pcm.length) { pcm = pcm.subarray(0, end); samples = pcm; }
+  }
+  if (HARNESS.segdump && pcm && pcm.length) {
+    const n = pcm.length, i16 = new Int16Array(n);
+    for (let k = 0; k < n; k++) { const v = Math.round(pcm[k] * 32767); i16[k] = v > 32767 ? 32767 : (v < -32768 ? -32768 : v); }
+    const u8 = new Uint8Array(i16.buffer); let bin = '';
+    for (let k = 0; k < u8.length; k += 8192) bin += String.fromCharCode.apply(null, u8.subarray(k, k + 8192));
+    post('seg-audio', { i: mySeg, n, start_s: Number.isFinite(startIdx) ? Math.round(startIdx) / 16000 : null, b64: btoa(bin) });
   }
   if (PREROLL_SAMPLES > 0 && Number.isFinite(startIdx) && startIdx > 0) {
     let want = Math.min(PREROLL_SAMPLES, Math.floor(startIdx));
