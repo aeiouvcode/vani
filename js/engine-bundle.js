@@ -2927,8 +2927,16 @@ const HARNESS = (() => {
        quiet speech and room tone occupy the same range - so the replacement must come from
        elsewhere: the decoder's no-speech signal, or the tokens-per-second of the final. */
     rmsguard: num('rmsguard', 0.00001),
+    /* ?shiftagree=1 re-decodes each segment from 200 ms into it and reports word agreement. A rate
+       cannot tell invented words from fast speech (measured 2026-12-18: a correct transcript at 1.8x
+       speed reads 3.91 words per speech second), so the garbling test has to be self-consistency:
+       speech survives a small shift, words that were never in the audio do not. */
+    shiftagree: num('shiftagree', 0),
     noguard: num('noguard', 0),
     partialgrowth: num('partialgrowth', 1.0),
+    /* 1 = skip a preview decode when the newest stride carries no speech energy relative to the
+       window's own peak. Measurement knob until it is shown not to change any published text. */
+    previewskip: num('previewskip', 0),
     /* Ceiling for ONE decode call, in seconds; 0 disables the bound (the pre-2026-12-14 behaviour).
        Measured 2026-12-14 on clip 1583: 9.25 s of the same audio decodes to 136 correct characters
        and 9.3 s returns nothing plus an uncaught C++ exception (___cxa_throw), so the recogniser has
@@ -2983,6 +2991,12 @@ const HARNESS = (() => {
     segpad: num('segpad', 0),
     segdither: num('segdither', 0),
     eplog: num('eplog', 0),
+    /* vadminSilence is the VAD's own trailing-silence requirement. Exposed as a knob so the endpoint delay can be
+       attributed: with the speech threshold at 0.35 changing nothing, the silence counter is the next candidate. */
+    vadminSilence: num('vadminSilence', 0.55),
+    /* phase=1 posts every boundary of a take from THIS clock (Date.now, the same epoch the page uses),
+       so a timeline can be built without subtracting the audio-length counter from wall time. */
+    phase: num('phase', 0),
     looprecov: (() => { try { return new URLSearchParams((self.location && self.location.search) || '').get('looprecov') || 'auto'; } catch (e) { return 'halves'; } })(),   // halves | prefix
     looprecovcut: num('looprecovcut', 0.95),  // fraction of the segment kept by the prefix recovery                 // 1 = report whether the recogniser says the stream ended (endpoint) after each decode         // seconds of noise-floor-matched dither appended instead of zeros               // seconds of silence appended to a segment before decode
     segnorm: num('segnorm', 0),             // >0 = scale each segment so its peak reaches this dBFS           // 1 = trim trailing near-silence from a segment before decoding   // 1 = re-decode each final in halves and report agreement   // seconds of new audio required before a partial re-decode        // 1 = disable the fallback guard entirely (measurement only)
@@ -3037,13 +3051,20 @@ const HARNESS = (() => {
     bench: num('bench', 0),
     tailgate: num('tailgate', 0),
     overlap: num('overlap', 0),
-    /* DEFAULT OFF (2026-12-17). The normalisation improves the loud-passage clip (219 -> 251 chars, the
-       fourth sentence's ending restored) but it INTRODUCES an invented sentence for six seconds of
-       digital silence after a loud passage: with it off the same clip returns both sentences and
-       nothing else (105 chars), with it on it appends "He made your religion and will." (137 chars),
-       twice, on the same build. Inventing speech is worse than losing it, so the lever stays available
-       and off until the silence case is closed. */
-    vadnorm: num('vadnorm', 0),
+    /* DEFAULT ON (2026-12-18). Was off since 2026-12-17 because it appended an invented sentence for six
+       seconds of DIGITAL silence after a loud passage on /tmp/loudsilence.wav. The guards added that day
+       (raw-peak floor, start derivation, trailing-silence rule) have closed that case: on this branch,
+       two takes per arm on the committed bench/audio/loudsilence.wav, both arms return the two sentences
+       and NOTHING for the silence, and the normalised arm returned the cleaner quiet sentence on both
+       takes (raw arm garbled it differently each time: "Orthodox sects." / "is Orthodox.").
+       The case for on: 25 clips, 504 words, two independent paired samples, retry gate on both arms -
+       raw VAD 23.0% then 24.8%, normalised 13.3% then 14.1% (gaps 9.7 and 10.7 points, 13/5/7 then
+       12/4/9 clips better/worse/same). It is also the STEADIER arm: five clips move by four errors or
+       more between runs on raw, against a largest movement of five on normalised with the rest inside
+       one or two. It touches the live mic feed only - liveFeed() is called on the offline live path, and
+       the streaming branch (?liveengine=stream) never reaches it, so streaming latency is untouched.
+       REVERT: ?vadnorm=0 restores the old behaviour with no code change. */
+    vadnorm: num('vadnorm', 1),
     tailsilence: num('tailsilence', 1),
     /* ?segdump=1 posts each decoded segment's PCM as int16 base64, so the audio the live path actually
        feeds the decoder can be compared with the file path on the same clip. An instrument, not a fix. */
@@ -3103,7 +3124,15 @@ function segFeatures(x) {
   return {rms, flat: flats.length ? flats[Math.floor(flats.length / 2)] : 0};
 }
 
+/* RETRY REPLAY (2026-12-18): a second pass over a finished take is asked for by the page and must not
+   paint the screen - its partials and finals belong to a pass the page may throw away, so they are
+   collected instead of shown. Only the three UI-bearing types are intercepted; diagnostics pass. */
+let retryCollect = null;
 function post(type, data, transfer) {
+  if (retryCollect) {
+    if (type === 'final') { retryCollect.texts.push((data && data.text) || ''); return; }
+    if (type === 'partial' || type === 'final-replace') return;
+  }
   const m = Object.assign({ type, __fromEngine: true }, data);
   if (__chan) __chan.dispatchEvent(new MessageEvent('message', { data: m }));
   else self.postMessage(m, transfer || []);
@@ -3285,7 +3314,7 @@ async function ensureVad() {
   if (vad) return;
   if (!vadModule) vadModule = await loadWasmModule('vad');
   vad = self.VaniVadGlue.createVad(vadModule, {
-    sileroVad: { model: './silero_vad.onnx', threshold: HARNESS.vadthr, minSpeechDuration: 0.25, minSilenceDuration: 0.55, maxSpeechDuration: 8, windowSize: VAD_WIN }, // 8s: wasm decode aborts past ~10s in one segment (measured); stay well under
+    sileroVad: { model: './silero_vad.onnx', threshold: HARNESS.vadthr, minSpeechDuration: 0.25, minSilenceDuration: HARNESS.vadminSilence, maxSpeechDuration: 8, windowSize: VAD_WIN }, // 8s: wasm decode aborts past ~10s in one segment (measured); stay well under
     sampleRate: 16000, numThreads: 1, provider: 'cpu', debug: 0,
   });
 }
@@ -3633,6 +3662,11 @@ let previewPrefix = '', previewPrefixLen = 0;
    decode agrees again, and publishes the extension at that point. Nothing already shown is
    ever withdrawn, so a partial always starts with the previous partial of the same segment.
    previewShownWords is per segment and is reset when a segment finishes or a take starts. */
+/* Revocable-head preview (2026-12-17): the provisional line is REPLACED on each update instead of
+   appended to, because append-only can never repair a wrong opening - measured on 1548 and 1510, the
+   first published line was "Oh, someone." / "And also." and stayed at the head of the line for the
+   rest of the take. Overlap agreement decides WHEN to update, not what may be shown. */
+let previewReplaceCount = 0;
 let previewShownWords = [];   // what the person can see, only ever grows
 let previewPrevFresh = [];    // the previous decode of this segment, the confirmation source
 let segNo = 0;                // segments finished, whether or not they produced text
@@ -3680,6 +3714,16 @@ function mergePreview(prefix, tail) {
   return pw.concat(tw.slice(k)).join(' ');
 }
 let inSpeech = false;
+/* Window counter and the window index each segment began on (2026-12-17). The VAD decides per 512-
+   sample window, so a segment start is always a multiple of 512 by construction - the question is
+   whether two runs of the same clip begin on the SAME window index. A one-step difference is 32 ms,
+   which on a 420 ms preview window is 7.6% of it and enough to change the decode completely. */
+let vadWinCount = 0, segOnsetWin = -1, segOnsetCaptureLen = -1;
+/* WHAT CLOSED THE SEGMENT (measurement, 2026-12-18). The live path's loss sits in takes whose first
+   segment is short - 0.15 s and 0.82 s on clips 1573 and 1620 - and a close that early has to be named
+   before any fix is chosen. Recorded per segment: the reason (endpoint, cap, flush), how many 32 ms
+   windows of non-detection preceded it, and the tail energy of the audio at the close. */
+let segCloseReason = 'endpoint', segCloseSilWins = 0, vadSilenceRun = 0;
 /* did this session ever produce words? The VAD can miss a whole clip (10 dB babble,
    measured 2026-12-13), in which case the person gets a blank transcript even though the
    audio is there and the engine can read it. live-stop falls back to one decode of the
@@ -3716,7 +3760,15 @@ function concat(chunks, len) {
 }
 
 let liveVadPeak = 0;
+/* DETECTED SPEECH SAMPLES for the take (2026-12-18). The truncation gate divided words by the clip's
+   duration, and a fixture with 12 s of silence appended took a PERFECT 21-of-21 transcript to 0.81
+   words/s and tripped a 0.85 floor - a false positive on exactly the person who pauses before speaking.
+   The denominator that means something is the speech the VAD actually found, so it is counted here and
+   reported with the take. */
+let detectedSamples = 0;
+let phaseFirstFrame = false;
 function liveFeed(chunk) {
+  if (HARNESS.phase && !phaseFirstFrame) { phaseFirstFrame = true; post('phase', {name: 'first-frame', at: Date.now(), samples: chunk.length}); }
   captureChunks.push(chunk); captureLen += chunk.length;
   livePending.push(chunk); livePendingLen += chunk.length;
   while (livePendingLen >= VAD_WIN) {
@@ -3733,6 +3785,7 @@ function liveFeed(chunk) {
        decode below use the untouched window and the raw capture buffer. */
     let pkWin = 0;
     for (let i = 0; i < win.length; i++) { const a = win[i] < 0 ? -win[i] : win[i]; if (a > pkWin) pkWin = a; }
+    const phasePkWin = pkWin;
     liveVadPeak = Math.max(pkWin, liveVadPeak * 0.99);
     const vg = HARNESS.vadnorm ? Math.max(0.05, Math.min(8, 0.1 / Math.max(liveVadPeak, 1e-4))) : 1;
     if (Math.abs(vg - 1) > 0.02) {
@@ -3742,7 +3795,9 @@ function liveFeed(chunk) {
     } else {
       vad.acceptWaveform(win);
     }
+    vadWinCount++;
     const detected = vad.isDetected();
+    if (detected) { detectedSamples += win.length; vadSilenceRun = 0; } else vadSilenceRun++;
     /* Measurement only: the VAD's own decision and the window's peak, per 32 ms window, so a segmenter
        that goes deaf after a loud passage can be seen doing it instead of inferred from the segment
        list. 2026-12-16: on a clip with a loud passage the VAD emitted nothing for 9.3 s afterwards. */
@@ -3754,17 +3809,27 @@ function liveFeed(chunk) {
         /* Index, not captureLen: captureLen resets inside a take, which collapsed 766 windows into the
            first three seconds and made a real series look like three seconds of data. Each window is
            32 ms, so time = index * 32 ms and the axis cannot lie. */
-        tr.push([self.__VANI_VADN, detected ? 1 : 0, Math.round(pk * 100) / 100]);
+        /* The peak is rounded to two decimals, which is fine for loud audio and useless for quiet: every
+           window of a clip peaking at -47.7 dBFS rounds to 0.00, so the clip's own maximum reads as 0 and
+           a threshold set relative to it has nothing to stand on (measured 2026-12-18: span of 3 to 18
+           windows on the quiet clips against 165 to 263 on the loud ones, which was a table of the
+           rounding). The fourth field is the same level in dBFS at 0.1 dB, which is scale-free and is
+           what any relative measure must read. */
+        const db = Math.round(200 * Math.log10(Math.max(pk, 1e-6))) / 10;
+        tr.push([self.__VANI_VADN, detected ? 1 : 0, Math.round(pk * 100) / 100, db]);
       }
     } catch (e) {}
+    if (HARNESS.phase) post('phase', {name: 'vadwin', at: Date.now(), detected: !!detected, pk: Math.round(phasePkWin * 1e4) / 1e4,
+      peak_track: Math.round(liveVadPeak * 1e4) / 1e4, in_speech: inSpeech, speech_s: Math.round(speechLen / 160) / 100});
     if (detected) {
-      if (!inSpeech) { inSpeech = true; speechLen = 0; lastPartialAt = 0; lastPartialLen = 0; }
+      if (!inSpeech) { inSpeech = true; speechLen = 0; lastPartialAt = 0; lastPartialLen = 0; segOnsetWin = vadWinCount - 1; segOnsetCaptureLen = captureLen; }
       speechPush(win);
     } else if (inSpeech) {
       speechPush(win);
     }
     while (!vad.isEmpty()) {
       const seg = vad.front(); vad.pop();
+      segCloseReason = 'endpoint'; segCloseSilWins = vadSilenceRun;
       /* A flushed segment may carry no start index. Without one the raw-audio guard cannot verify it,
          and an unverifiable segment is exactly where an invented sentence came from (2026-12-17), so
          the position is derived from the capture instead of left undefined. */
@@ -3775,6 +3840,7 @@ function liveFeed(chunk) {
     /* knob only: close a segment that has grown past the cap, so the partial re-decode
        never runs on a segment older than the cap */
     if (LIVE_CAP_SAMPLES && inSpeech && speechLen >= LIVE_CAP_SAMPLES) {
+      segCloseReason = 'cap'; segCloseSilWins = vadSilenceRun;
       finishSegment(speechBuf.subarray(0, speechLen));
       inSpeech = false; speechLen = 0;
     }
@@ -3786,10 +3852,88 @@ function liveFeed(chunk) {
        second on 1526, 31 decode calls). Requiring new audio before re-decoding cuts that; default
        0 keeps the shipped behaviour. */
     const growth = HARNESS.partialgrowth * 16000;
-    if (inSpeech && speechLen > partialFloor && performance.now() - lastPartialAt > 400 && (speechLen - lastPartialLen >= growth)) {
+    /* MEASUREMENT (2026-12-17): the preview published nothing on a real clip while every VAD knob said
+       speech was present. Say which term of the gate refused, so "the preview is silent" becomes a
+       named cause rather than a deduction. */
+    if (HARNESS.phase) post('pgate', {in_speech: inSpeech, speech_s: Math.round(speechLen / 160) / 100,
+      floor_s: partialFloor / 16000, since_last_ms: Math.round(performance.now() - lastPartialAt),
+      grown_s: Math.round((speechLen - lastPartialLen) / 160) / 100, growth_s: growth / 16000,
+      mode: PREVIEW_MODE || 'window', window_s: LIVE_WINDOW_S});
+    if (!retryCollect && inSpeech && speechLen > partialFloor && performance.now() - lastPartialAt > 400 && (speechLen - lastPartialLen >= growth)) {
       lastPartialLen = speechLen;
       lastPartialAt = performance.now();
-      if (PREVIEW_MODE === 'splice' || PREVIEW_MODE === 'both') {
+      if (PREVIEW_MODE === 'replace') {
+        /* Cheap pre-check before the model sees the window (2026-12-17): if the newest stride carries
+           no speech energy relative to the window's own peak, the person is in a pause and the decode
+           cannot change - skip it. Knob-only until measured, because on continuous speech it can save
+           nothing and a cost fix that alters the caption would not be a cost fix. */
+        if (HARNESS.previewskip) {
+          const strideN = Math.max(1, Math.round(HARNESS.partialgrowth * 16000));
+          const winFrom = Math.max(0, speechLen - LIVE_WINDOW_SAMPLES);
+          let pkAll = 0, pkNew = 0;
+          for (let i = winFrom; i < speechLen; i++) { const a = speechBuf[i] < 0 ? -speechBuf[i] : speechBuf[i]; if (a > pkAll) pkAll = a; }
+          const newFrom = Math.max(winFrom, speechLen - strideN);
+          for (let i = newFrom; i < speechLen; i++) { const a = speechBuf[i] < 0 ? -speechBuf[i] : speechBuf[i]; if (a > pkNew) pkNew = a; }
+          if (pkAll > 0 && pkNew < pkAll * 0.02) {
+            liveTiming.audioMs = captureLen / 16;
+            if (HARNESS.phase) post('pdec', {mode: 'replace', skipped: true, pk_all: Math.round(pkAll * 1e4) / 1e4, pk_new: Math.round(pkNew * 1e4) / 1e4});
+            return;
+          }
+        }
+        const winFrom2 = LIVE_WINDOW_SAMPLES && speechLen > LIVE_WINDOW_SAMPLES ? speechLen - LIVE_WINDOW_SAMPLES : 0;
+        const pcm = speechBuf.subarray(winFrom2, speechLen);
+        WORK.inflight = (WORK.inflight || 0) + 1;
+        WORK.maxInflight = Math.max(WORK.maxInflight || 0, WORK.inflight);
+        const seq = (WORK.decodeSeq = (WORK.decodeSeq || 0) + 1);
+        const gap = WORK.lastDecodeEnd ? Math.round(Date.now() - WORK.lastDecodeEnd) : null;
+        const t0 = performance.now();
+        const text = asrDecode(pcm);
+        WORK.inflight--;
+        WORK.lastDecodeEnd = Date.now();
+        liveTiming.decodeMs += performance.now() - t0;
+        liveTiming.audioMs = captureLen / 16;
+        const fresh = String(text || '').split(/\s+/).filter(Boolean);
+        const prev = previewPrevFresh;
+        let agree = 0;
+        if (prev.length && fresh.length) {
+          const lim = Math.min(prev.length, fresh.length);
+          for (let kk = lim; kk > 0; kk--) { if (previewRangeEq(prev, prev.length - kk, fresh, 0, kk)) { agree = kk; break; } }
+        }
+        previewPrevFresh = fresh;
+        /* Confirmation for the FIRST publish too (2026-12-17). "First decode of a segment always
+           publishes" was the last append-only remnant in this design: it showed an unconfirmed 2 s
+           decode, which is exactly what the window sweep measured to be wrong ("Oh, someone." for
+           "When you call someone"). Requiring agreement costs one stride and removes the wrong
+           opening. A caption that is briefly absent is honest; one that opens with a guess is not. */
+        const first = previewReplaceCount === 0;
+        if (fresh.length && agree >= 2) {
+          previewReplaceCount++;
+          liveProduced = true;
+          /* confirmed_words: how much of this line the previous decode also produced. The page shows
+             that prefix in the reading style and the rest lighter with a trailing ellipsis, so the
+             reader can see which part is still moving. A self-confirmation scheme cannot detect a
+             systematic error, so the honest signal is "this part is not settled yet", not "this is
+             right" (2026-12-17). */
+          post('partial', { text: collapseRepeats(fresh.join(' ')), provisional: true, confirmed: agree, confirmed_words: agree, seg: segNo + 1 });
+        }
+        if (HARNESS.phase) {
+          /* The exact audio the decoder was handed, hashed (2026-12-17). Two runs of the same clip
+             produced different text on identical settings; the model is deterministic given its
+             input, so either the input differs (a buffer race) or the runtime is not deterministic.
+             An index range is not enough - the same range can hold different samples - so the samples
+             are hashed and the hash travels with the words. */
+          let hh = 2166136261 >>> 0;
+          for (let i = winFrom2; i < speechLen; i++) {
+            const q = Math.round(Math.max(-1, Math.min(1, speechBuf[i])) * 32767) | 0;
+            hh ^= (q & 0xffff); hh = Math.imul(hh, 16777619) >>> 0;
+            hh ^= ((q >> 16) & 0xffff); hh = Math.imul(hh, 16777619) >>> 0;
+          }
+          post('pwin', {seq, gap, max_inflight: WORK.maxInflight, rate_ratio: WORK.takeStartWall ? Math.round(captureLen / Math.max(0.001, (Date.now() - WORK.takeStartWall) / 1000)) : null,
+            onset_win: segOnsetWin, onset_sample: segOnsetWin * 512,
+            fed_at_onset: (segOnsetWin + 1) * 512, capture_len_at_onset: segOnsetCaptureLen, vad_wins: vadWinCount, from: winFrom2, to: speechLen, len: speechLen - winFrom2, h: hh, words: fresh.length,
+            agree, text: collapseRepeats(fresh.join(' ')).slice(0, 60)});
+        }
+      } else if (PREVIEW_MODE === 'splice' || PREVIEW_MODE === 'both') {
         const from = Math.max(0, previewPrefixLen - PREVIEW_OVERLAP);
         const tail = speechBuf.subarray(from, Math.min(speechLen, from + PREVIEW_TAIL + PREVIEW_OVERLAP));
         const t0 = performance.now();
@@ -3813,7 +3957,10 @@ function liveFeed(chunk) {
         const text = asrDecode(pcm);
         liveTiming.decodeMs += performance.now() - t0;
         liveTiming.audioMs = captureLen / 16;
-        if (text) { const shown = appendOnlyPreview(text); if (shown) { liveProduced = true; post('partial', { text: shown, seg: segNo + 1 }); } }
+        if (HARNESS.phase) { const shownDbg = text ? appendOnlyPreview(text) : '';
+          post('pdec', {chars: text.length, text: text.slice(0, 90), shown: shownDbg.length, shown_text: shownDbg.slice(0, 90)});
+          if (shownDbg) { liveProduced = true; post('partial', { text: shownDbg, seg: segNo + 1 }); } }
+        else if (text) { const shown = appendOnlyPreview(text); if (shown) { liveProduced = true; post('partial', { text: shown, seg: segNo + 1 }); } }
       }
     }
   }
@@ -4058,6 +4205,7 @@ function decodeBounded(pcm) {
 }
 
 function finishSegment(samples, startIdx) {
+  if (HARNESS.phase) post('phase', {name: 'endpoint', at: Date.now(), samples: samples ? samples.length : 0});
   previewPrefix = ''; previewPrefixLen = 0;
   previewShownWords = [];
   previewPrevFresh = [];
@@ -4207,9 +4355,25 @@ function finishSegment(samples, startIdx) {
     if (end < pcm.length) pcm = pcm.subarray(0, end);
   }
   if (useDenoise && denoiser) pcm = denoiseOrRaw(pcm);
+  if (HARNESS.phase) post('phase', {name: 'decode-start', at: Date.now(), samples: pcm.length});
   const t0 = performance.now();
   const text = decodeBounded(pcm);
   liveTiming.decodeMs += performance.now() - t0;
+  /* SHIFT AGREEMENT (measurement, 2026-12-18): decode the same segment from 200 ms further in and ask
+     how many of the first decode's words survive. Speech is anchored to the signal and survives a small
+     shift; words the decoder invented are anchored to nothing. Reported per segment, never shown. */
+  if (HARNESS.shiftagree && text && pcm.length > 8000) {
+    try {
+      const sT0 = performance.now();
+      const shifted = (decodeBounded(pcm.subarray(3200)) || '').trim();
+      const shiftMs = Math.round(performance.now() - sT0);
+      const words = (x) => String(x).toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean);
+      const A = words(text), B = new Set(words(shifted));
+      let hit = 0; for (const w of A) if (B.has(w)) hit++;
+      post('shift-agree', { words: A.length, shifted_words: B.size, agree: A.length ? Math.round(hit / A.length * 1000) / 1000 : null, seg_s: Math.round(pcm.length / 160) / 100, shift_ms: shiftMs });
+    } catch (e) { post('shift-agree', { error: String((e && e.message) || e).slice(0, 120) }); }
+  }
+  if (HARNESS.phase) post('phase', {name: 'decode-end', at: Date.now(), text_len: (text||'').length});
   /* QUALITY TRIGGER probe: the retry policy only fires on mechanical failure (a loop or an abort),
      so a quietly wrong transcript never triggers anything - 1548 produced WER 40% on the plain path
      with ratio 1.32, the cheapest and worst row in the work table. Re-decode the segment in halves
@@ -4224,7 +4388,20 @@ function finishSegment(samples, startIdx) {
     let inter = 0; for (const w of A) if (B.has(w)) inter++;
     post('quality-flag', { words: A.size, half_words: B.size, overlap: A.size ? Math.round(inter / A.size * 1000) / 1000 : null });
   }
-  if (HARNESS.livedump) liveSegRows.push({i: mySeg, len_s: Math.round(pcm.length) / 16000, seg_s: Math.round(samples.length) / 16000, preroll_s: Math.round((pcm.length - samples.length)) / 16000, start_s: Number.isFinite(startIdx) ? Math.round(startIdx) / 16000 : null, text: text || null, dropped: text ? null : 'decoded to nothing'});
+  /* The audio AT the close: RMS and peak of the segment's last 200 ms, against the segment's own body
+     level. A close on a breath or a click shows up here as a tail far below the body. */
+  let tailDb = null, bodyDb = null, tailPkDb = null;
+  if (samples && samples.length) {
+    const tail = samples.subarray(Math.max(0, samples.length - 3200));
+    let e = 0, pk = 0;
+    for (let i = 0; i < tail.length; i++) { const a = tail[i] < 0 ? -tail[i] : tail[i]; if (a > pk) pk = a; e += tail[i] * tail[i]; }
+    tailDb = Math.round(20 * Math.log10(Math.max(Math.sqrt(e / Math.max(1, tail.length)), 1e-9)) * 10) / 10;
+    tailPkDb = Math.round(20 * Math.log10(Math.max(pk, 1e-9)) * 10) / 10;
+    let be = 0;
+    for (let i = 0; i < samples.length; i++) be += samples[i] * samples[i];
+    bodyDb = Math.round(20 * Math.log10(Math.max(Math.sqrt(be / samples.length), 1e-9)) * 10) / 10;
+  }
+  if (HARNESS.livedump) liveSegRows.push({i: mySeg, len_s: Math.round(pcm.length) / 16000, seg_s: Math.round(samples.length) / 16000, preroll_s: Math.round((pcm.length - samples.length)) / 16000, start_s: Number.isFinite(startIdx) ? Math.round(startIdx) / 16000 : null, close: segCloseReason, sil_wins: segCloseSilWins, body_db: bodyDb, tail_db: tailDb, tail_pk_db: tailPkDb, text: text || null, dropped: text ? null : 'decoded to nothing'});
   if (!text) return;
   lastSegEnd = Number.isFinite(startIdx) ? Math.floor(startIdx) + samples.length : NaN;
   const segId = ++segSeq;
@@ -4234,7 +4411,7 @@ function finishSegment(samples, startIdx) {
     || (HARNESS.formatloc === 'in' ? formatGuard(text) : null)
     || (HARNESS.stability ? stabilityGuard(text, pcm, samples, startIdx) : null);
   post('final', { text, t: captureLen / 16000, segId, seg: mySeg, digit_guard: segGuard });
-  if (refineWanted) {
+  if (refineWanted && !retryCollect) {
     refineQueue.push({ segId, samples: pcm.slice() });  // pcm may view speechBuf: own it
     pumpRefine();
   }
@@ -4245,6 +4422,7 @@ function liveStop() {
     vad.flush();
     while (!vad.isEmpty()) {
       const seg = vad.front(); vad.pop();
+      segCloseReason = 'flush'; segCloseSilWins = vadSilenceRun;
       const st = Number.isFinite(seg.start) ? seg.start : Math.max(0, captureLen - (seg.samples ? seg.samples.length : 0));
       finishSegment(seg.samples, st);
     }
@@ -4355,8 +4533,9 @@ const __handler = async (ev) => {
         }
         liveIntent = false;
         clearTimeout(liveIntentTimer);
-        captureChunks = []; captureLen = 0; liveTiming = { decodeMs: 0, audioMs: 0 }; WORK.streamSegStart = 0; WORK.provDone = 0; WORK.lastProvAt = 0; WORK.provMs = 0; WORK.provCount = 0; WORK.segFullText = '';
+        captureChunks = []; captureLen = 0; detectedSamples = 0; liveTiming = { decodeMs: 0, audioMs: 0 }; WORK.streamSegStart = 0; WORK.provDone = 0; WORK.lastProvAt = 0; WORK.provMs = 0; WORK.provCount = 0; WORK.segFullText = '';
         WORK.streamStarts = (WORK.streamStarts || 0) + 1;
+        WORK.takeStartWall = Date.now(); WORK.inflight = 0; WORK.maxInflight = 0; WORK.decodeSeq = 0; WORK.lastDecodeEnd = 0;
         if (LIVE_ENGINE === 'stream') {
           /* Branch-local: the streaming engine owns its own recogniser and stream object. */
           await ensureLiveOnline();
@@ -4370,7 +4549,7 @@ const __handler = async (ev) => {
           rebuildsThisSession = 0;
           WORK.decodeCalls = 0; WORK.decodedSamples = 0; WORK.tokens = 0;
           if (!recognizers[currentModel]) { try { await ensureAsr(currentModel); } catch (e) { post('engine-reinit', { model: currentModel, cause: 'live-start-failed', err: String((e && e.message) || e) }); } }
-          previewPrefix = ''; previewPrefixLen = 0; previewShownWords = []; previewPrevFresh = [];
+          previewPrefix = ''; previewPrefixLen = 0; previewShownWords = []; previewPrevFresh = []; previewReplaceCount = 0;
           inSpeech = false; speechLen = 0; livePending = []; livePendingLen = 0;
           if (vad) vad.reset();
         }
@@ -4381,11 +4560,39 @@ const __handler = async (ev) => {
            that fed immediately lost the first 4 s of an 8 s clip and its transcript looked like a
            product defect. */
         liveActive = true;
+        /* STATE-LEAK PROBE (2026-12-18): the second recording of a session reproduces the first one's
+           transcript, so report what a take INHERITS at its start rather than assuming the reset ran.
+           carry_chunks and carry_len are the previous take's audio if the reset missed; stream tells
+           whether a recogniser outlived the previous stop. */
+        post('take-start-diag', {carry_chunks: captureChunks.length, carry_len: captureLen,
+          stream: !!liveStream, live_engine: LIVE_ENGINE, starts: WORK.streamStarts || 0});
         post('live-ready', {});
         break;
       case 'live-chunk': {
         if (!liveActive) break;
         let pcm = new Float32Array(m.buffer);
+        /* The opening chunks decide the caption's first line, and ten runs of one clip showed the
+           first-window hash differing in 3 of 10 with an identical onset index and an identical
+           received-sample count at onset. Log the first three chunks' length and sample hash so the
+           capture side and the schedule side can be told apart (2026-12-17). */
+        if (HARNESS.phase) {
+          WORK.chunkN = (WORK.chunkN || 0) + 1;
+          if (WORK.chunkN <= 3) {
+            const arr = new Float32Array(m.buffer);
+            let ch = 2166136261 >>> 0;
+            for (let i = 0; i < arr.length; i++) {
+              const q = Math.round(Math.max(-1, Math.min(1, arr[i])) * 32767) | 0;
+              ch ^= (q & 0xffff); ch = Math.imul(ch, 16777619) >>> 0;
+              ch ^= ((q >> 16) & 0xffff); ch = Math.imul(ch, 16777619) >>> 0;
+            }
+            post('pchunk', {n: WORK.chunkN, len: arr.length, h: ch, at: Date.now()});
+          } else if (WORK.chunkN <= 4000) {
+            /* Full length series with no hash: the chunk-length question (2026-12-17) needs every
+               chunk's length, not the first three, to show whether a configuration's stream runs
+               short and whether that deficit accumulates. */
+            post('pchunk', {n: WORK.chunkN, len: new Float32Array(m.buffer).length, at: Date.now()});
+          }
+        }
         if (LIVE_ENGINE === 'stream') {
           /* Input level normalisation, shipped. The preview path used to hand the raw chunk to
              acceptWaveform with no gain at all, and a quiet recording produced no preview: clip 1595
@@ -4483,7 +4690,52 @@ const __handler = async (ev) => {
         const bT0 = performance.now();
         let bText = '';
         try { bText = (decodeBounded(bPcm) || '').trim(); } catch (e) { bText = ''; }
-        post('bench-done', {audio_s: Math.round(bPcm.length / 160) / 100, ms: Math.round((performance.now() - bT0) * 10) / 10, chars: bText.length, rep: m.rep || 0});
+        /* text as well as chars: the window sweep asks what a bounded window decodes TO, and a
+           character count cannot be scored against a reference. Harness-gated like the rest. */
+        post('bench-done', {audio_s: Math.round(bPcm.length / 160) / 100, ms: Math.round((performance.now() - bT0) * 10) / 10, chars: bText.length, text: bText, rep: m.rep || 0, win_s: m.win_s || null, at_s: m.at_s || null});
+        break;
+      }
+      /* RETRY-NORMALISE (2026-12-18): the page decided a take's transcript is too sparse for its own
+         audio, and hands back THE SAME AUDIO with the ingest normaliser already applied. This replays
+         the live pipeline over it - the same VAD, the same windows, the same segment decode - with the
+         UI messages suppressed, and returns the text. A real second pass through the same instrument:
+         the only thing that differs from the first pass is the level of the audio. */
+      case 'retry-normalise': {
+        const retryAudio = new Float32Array(m.buffer);
+        const retryAudioS = Math.round(retryAudio.length / 160) / 100;
+        try {
+          await ensureVad();
+          await ensureAsr(currentModel);
+          if (vad) vad.reset();
+          inSpeech = false; speechLen = 0; livePending = []; livePendingLen = 0;
+          captureChunks = []; captureLen = 0; liveTiming = { decodeMs: 0, audioMs: 0 };
+          lastSegEnd = NaN; segGuardFires = 0; liveVadPeak = 0;
+          previewPrefix = ''; previewPrefixLen = 0; previewShownWords = []; previewPrevFresh = [];
+          retryCollect = { texts: [] };
+          const RETRY_CH = 1024;
+          for (let i = 0; i < retryAudio.length; i += RETRY_CH) {
+            liveFeed(retryAudio.subarray(i, Math.min(retryAudio.length, i + RETRY_CH)));
+          }
+          if (vad) {
+            vad.flush();
+            while (!vad.isEmpty()) {
+              const seg = vad.front(); vad.pop();
+              const st = Number.isFinite(seg.start) ? seg.start : Math.max(0, captureLen - (seg.samples ? seg.samples.length : 0));
+              finishSegment(seg.samples, st);
+            }
+            vad.reset();
+          }
+          const texts = retryCollect.texts.slice();
+          retryCollect = null;
+          inSpeech = false; speechLen = 0; livePending = []; livePendingLen = 0;
+          captureChunks = []; captureLen = 0; liveVadPeak = 0;
+          post('retry-done', { id: m.id, text: texts.join(' ').trim(), pieces: texts.length, audio_s: retryAudioS });
+        } catch (e) {
+          retryCollect = null;
+          try { if (vad) vad.reset(); } catch (e2) {}
+          captureChunks = []; captureLen = 0; inSpeech = false; speechLen = 0; livePending = []; livePendingLen = 0;
+          post('retry-done', { id: m.id, text: '', error: String((e && e.message) || e).slice(0, 200), audio_s: retryAudioS });
+        }
         break;
       }
       case 'live-stop': {
@@ -4526,7 +4778,7 @@ const __handler = async (ev) => {
           } catch (e) { sessionRefined = null; }
           if (sessionRefined) post('session-refined', { text: sessionRefined, audio_s: Math.round(audio.length / 160) / 100, source: 'offline' });
           post('work', { decode_calls: WORK.decodeCalls, decoded_audio_s: Math.round(WORK.decodedSamples) / 16000, tokens: WORK.tokens, heap_mb: (asrModule && asrModule.HEAPU8) ? Math.round(asrModule.HEAPU8.length / 1048576 * 10) / 10 : null, ...memProbe(), heap_keys: asrModule ? Object.keys(asrModule).filter(k => /heap|memory/i.test(k)).join(',') : null });
-        post('live-stopped', { buffer: audio.buffer, timing }, [audio.buffer]);
+        post('live-stopped', { buffer: audio.buffer, timing, speech_s: Math.round(detectedSamples / 160) / 100 }, [audio.buffer]);
           break;
         }
         liveIntent = false;
@@ -4668,7 +4920,7 @@ const __handler = async (ev) => {
           });
         }
         post('work', { decode_calls: WORK.decodeCalls, decoded_audio_s: Math.round(WORK.decodedSamples) / 16000, tokens: WORK.tokens, heap_mb: (asrModule && asrModule.HEAPU8) ? Math.round(asrModule.HEAPU8.length / 1048576 * 10) / 10 : null, ...memProbe(), heap_keys: asrModule ? Object.keys(asrModule).filter(k => /heap|memory/i.test(k)).join(',') : null });
-        post('live-stopped', { buffer: audio.buffer, timing }, [audio.buffer]);
+        post('live-stopped', { buffer: audio.buffer, timing, speech_s: Math.round(detectedSamples / 160) / 100 }, [audio.buffer]);
         pumpRefine();  // mic is off: base verifies the drafts now
         scheduleDenoiseWarm();
         break;
@@ -5074,6 +5326,23 @@ const __handler = async (ev) => {
         const finalText = (lastText + ' ' + ((fin && fin.text) || '')).trim();
         stream.free();
         post('stream-bench-done', {load_ms: loadMs, per, text: finalText, wall_ms: Math.round(tEnd - t0Total), audio_s: samples.length / 16000, decodes, rec_config: {enableEndpoint: streamRec.config.enableEndpoint, rule1MinTrailingSilence: streamRec.config.rule1MinTrailingSilence, hotwordsScore: streamRec.config.hotwordsScore, maxActivePaths: streamRec.config.maxActivePaths}, first_text_decode: firstTextDecode, tail_added_chars: tailAdded, agc_gain: agcState ? Math.round(agcState.gain * 100) / 100 : null});
+        break;
+      }
+      /* Harness-only: the VAD's own pause map for a buffer, one flag per 32 ms window. The window
+         sweep argued about where a window should start; the question it could not answer is where a
+         window should END, and that needs the detector's boundaries rather than a fixed offset. */
+      case 'bench-vad': {
+        if (!HARNESS.bench) { post('bench-vad-done', {refused: true}); break; }
+        await ensureVad();
+        const vpcm = new Float32Array(m.buffer);
+        vad.reset();
+        const det = [];
+        for (let i = 0; i + 512 <= vpcm.length; i += 512) {
+          vad.acceptWaveform(vpcm.subarray(i, i + 512));
+          det.push(vad.isDetected() ? 1 : 0);
+          while (!vad.isEmpty()) vad.pop();
+        }
+        post('bench-vad-done', {det, win_ms: 32});
         break;
       }
       case 'bench': {

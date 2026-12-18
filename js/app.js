@@ -67,8 +67,22 @@ let capturing = false;
 let sessionSegments = [];  // {text, t}
 let fileSeq = 0;
 
+/* The toast used to sit at a fixed bottom: 86px and covered the mic dock's lower half and its label -
+   a confirmation on top of the control it confirms (seen in a frame, 2026-12-18). Measure the dock's real
+   top edge and put the toast above it with clearance; arithmetic on a guessed height is what leaves 4 px
+   of overlap. */
+function placeToast() {
+  try {
+    const dock = document.getElementById('micDock');
+    if (!dock || dock.classList.contains('hidden')) return;
+    const r = dock.getBoundingClientRect();
+    if (!r.height) return;
+    els.toast.style.bottom = Math.round(window.innerHeight - r.top + 10) + 'px';
+  } catch (e) {}
+}
 function toast(msg, ms = 2600) {
   els.toast.textContent = msg;
+  placeToast();
   els.toast.classList.remove('hidden');
   clearTimeout(toast._t);
   toast._t = setTimeout(() => els.toast.classList.add('hidden'), ms);
@@ -261,7 +275,7 @@ function wireWorkerMessages() {
           latency.tapToFirstWordMs = Math.round(performance.now() - latency._tapAt);
           latencyPersist();
         }
-        els.partial.textContent = m.text;
+        renderPartial(m);
         break;
       }
       case 'final': {
@@ -324,7 +338,25 @@ function wireWorkerMessages() {
         setTakeState(false);
         els.micBtn.classList.remove('active');
         els.levelFill.style.width = '0%';
-        onCaptureDone(m.buffer, m.timing);
+        finishTake(m.buffer, m.timing, m.speech_s);
+        break;
+      }
+      case 'live-segs': {
+        /* measurement only (?livedump=1): the live path's segment list, for the rig */
+        self.__VANI_LIVESEGS = m;
+        break;
+      }
+      case 'work': {
+        self.__VANI_WORK = m;
+        break;
+      }
+      case 'shift-agree': {
+        /* measurement only (?shiftagree=1): kept for the rig to read after the take */
+        (self.__VANI_SHIFT = self.__VANI_SHIFT || []).push(m);
+        break;
+      }
+      case 'retry-done': {
+        if (retryWait && retryWait.id === m.id) retryWait.finish(m.text, m.error);
         break;
       }
       case 'file-progress': {
@@ -420,9 +452,69 @@ let engineText = '';
    precondition for ever re-enabling a display-time view: copy and share used to read
    els.editor.textContent. */
 const transcript = { text: '' };
-const transcriptText = () => transcript.text;
-function renderTranscript() { els.editor.textContent = transcript.text; syncDockActions(); }
+/* With per-take marks present, the editor's DOM is the source of truth: serialise the text runs and skip
+   the marks, so Copy and Share can never carry a timestamp into someone's document. */
+const transcriptText = () => (takeMarks.length ? editorRuns().text : transcript.text);
+/* PER-TAKE BOUNDARY (2026-12-18). A second recording appends to the first, which is the behaviour we
+   want, but the document cannot then say where one recording ended and the next began. The boundary is a
+   TIMESTAMP, because a reader of dictated notes wants when and not merely that something changed, and it
+   is a STRUCTURAL element rather than characters in transcript.text: Copy reads transcript.text, so
+   anything put in the string would hand the reader chrome they never dictated. The element is
+   contenteditable=false and user-select:none so it cannot be dragged into a selection either. Marks are
+   held as offsets into transcript.text and re-rendered with the text; a manual edit that changes the text
+   length shifts them, which is the known cost of keeping the string clean. */
+let takeMarks = [];
+const takeMarkLabel = (d) => { try { return d.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}); } catch (e) { return ''; } };
+/* Serialise the editor into clean prose plus the marks' CURRENT offsets. The browser maintains each
+   mark's position in the DOM as the user types, so an edit above a boundary cannot move the timestamp;
+   transcript.text is then rebuilt from the DOM rather than being the thing the marks point into. */
+function editorRuns() {
+  let out = '';
+  const marks = [];
+  const walk = (node) => {
+    for (const n of node.childNodes) {
+      if (n.nodeType === 3) { out += n.nodeValue; continue; }
+      if (n.nodeType !== 1) continue;
+      if (n.classList && n.classList.contains('take-boundary')) { marks.push({ at: out.length, label: n.textContent }); continue; }
+      const block = /^(DIV|P|LI|BR)$/.test(n.tagName);
+      if (block && out && !/\s$/.test(out)) out += ' ';
+      walk(n);
+      if (block && out && !/\s$/.test(out)) out += ' ';
+    }
+  };
+  walk(els.editor);
+  return { text: out.replace(/\s+$/,'').replace(/^\s+/,''), marks };
+}
+function renderTranscript() {
+  const text = transcript.text;
+  if (!takeMarks.length) { els.editor.textContent = text; syncDockActions(); return; }
+  els.editor.textContent = '';
+  const marks = takeMarks.slice().sort((a, b) => a.at - b.at);
+  let pos = 0;
+  for (const m of marks) {
+    const cut = Math.min(Math.max(m.at, pos), text.length);
+    if (cut > pos) els.editor.appendChild(document.createTextNode(text.slice(pos, cut)));
+    const d = document.createElement('div');
+    d.className = 'take-boundary';
+    d.contentEditable = 'false';
+    d.setAttribute('data-take-mark', '1');
+    d.textContent = m.label;
+    els.editor.appendChild(d);
+    pos = cut;
+  }
+  if (pos < text.length) els.editor.appendChild(document.createTextNode(text.slice(pos)));
+  syncDockActions();
+}
 function setTranscriptText(t) { transcript.text = t || ''; renderTranscript(); }
+/* A manual edit changes the text, not the marks: take the marks' offsets from the DOM and rebuild the
+   string from the DOM, so the timestamp stays where the user left it. */
+function syncFromEditor() {
+  if (!takeMarks.length) return;
+  const r = editorRuns();
+  try { window.__syncs = (window.__syncs || 0) + 1; window.__lastRuns = {text: r.text, marks: r.marks}; } catch (e) {}
+  transcript.text = r.text;
+  takeMarks = r.marks;
+}
 function noteEngineText() { engineText = transcript.text; }
 function appendToEditor(text, segId) {
   const t = postProcess(text);
@@ -605,6 +697,33 @@ function showMicPanel(errName) {
 }
 function hideMicPanel() { const p = $('micPanel'); if (p) p.classList.add('hidden'); }
 
+/* The provisional line, in two tones (2026-12-17). A caption's contract is "this is what I heard so
+   far", not "this is what was said", so the part two decodes agreed on reads in the normal style and
+   the part only the latest decode produced reads lighter, with an ellipsis, because it is still
+   arriving. Nothing here can tell a right word from a wrong one - a self-confirmation scheme cannot
+   detect a systematic error - so the element signals SETTLEMENT, not correctness, and the final
+   remains the record. */
+function renderPartial(m) {
+  const text = String(m.text || '');
+  /* HELD 2026-12-18 (main): the two-tone provisional line is a new visual behaviour, not a repair, and it
+     ships as a patch for the owner to see on his phone rather than inside this deploy. Single tone here,
+     which is the shipped behaviour. */
+  els.partial.textContent = text; return;
+  const words = text.split(/\s+/).filter(Boolean);
+  const confirmed = Number.isFinite(m.confirmed_words) ? Math.max(0, Math.min(words.length, m.confirmed_words)) : words.length;
+  if (!m.provisional || confirmed >= words.length) { els.partial.textContent = text; return; }
+  const head = words.slice(0, confirmed).join(' ');
+  const tail = words.slice(confirmed).join(' ');
+  els.partial.textContent = '';
+  const h = document.createElement('span');
+  h.className = 'settled';
+  h.textContent = head ? head + ' ' : '';
+  const t = document.createElement('span');
+  t.className = 'settling';
+  t.textContent = tail;
+  els.partial.append(h, t);
+}
+
 function setTakeState(on) {
   const hint = document.querySelector('.mic-hint');
   if (!hint) return;
@@ -614,11 +733,203 @@ function setTakeState(on) {
 /* A tap on "Hold to talk" is the gesture people actually make, and it used to leave an empty
    editor with no message. Measured 2026-12-16 by driving the live page: a click (no hold) produced
    nothing at all, so the page said neither "I heard you" nor "I did not". */
+/* Ingest normalisation. Measured 2026-12-17: with the browser's voice processing off, quiet takes score
+   worse on the whole corpus (32.7% vs 18.5% word errors); scaled so each clip's speech RMS equals the loud
+   eight's median (0.0667, -23.5 dBFS) the same quiet clips come back to 23.4%, and at that level the
+   platform's processing makes no difference either way (24.2% with it off). So the level is the thing that
+   matters, and the product should set it itself rather than let the platform level, gate and reshape.
+
+   HOW FAR TO LIFT IS DECIDED BY THE TAKE, NOT BY A CAP. A fixed ceiling cannot tell 1531 - clean content
+   that is merely quiet, needing +42 dB - from a take that is quiet AND noisy, where the same lift raises the
+   hiss to a wall. So the gain is bounded by the noise floor: the quietest tenth of the windows so far is the
+   floor, and the lift stops when that floor would reach NORM_FLOOR_BOUND. Each take therefore reports which
+   condition stopped it - 'target' (it reached 0.0667 RMS) or 'noise-floor' (lifting further would have made
+   the floor audible) - and the floor and allowed gain beside it. */
+const NORM_TARGET_RMS = 0.0667;
+/* The bound is a parameter, not a constant, because it is a choice and it is being measured: ?floorbound=-40
+   sets it in dBFS. The default is -50.5, which is where the first pass ran. */
+const NORM_FLOOR_BOUND_DB = (() => {
+  const m = /[?&]floorbound=(-?\d+(?:\.\d+)?)/.exec(location.search);
+  return m ? parseFloat(m[1]) : -50.5;
+})();
+const NORM_FLOOR_BOUND = Math.pow(10, NORM_FLOOR_BOUND_DB / 20);
+const NORM_SANITY_DB = 60, NORM_SANITY_GAIN = Math.pow(10, NORM_SANITY_DB / 20);
+let normGain = 1, normN = 0, normSpeech = 0, normAcc = 0, normWins = [];
+function resetIngestNorm() {
+  normGain = 1; normN = 0; normSpeech = 0; normAcc = 0; normWins = [];
+  window.__vaniNorm = { gain_db: 0, target_rms: NORM_TARGET_RMS, floor_bound: NORM_FLOOR_BOUND, stopped: 'none' };
+}
+function applyIngestNorm(buf) {
+  let acc = 0, speech = 0;
+  for (let i = 0; i < buf.length; i++) {
+    const v = buf[i];
+    acc += v * v; normN++;
+    if (v > 0.002 || v < -0.002) { speech++; normSpeech++; normAcc += v * v; }
+  }
+  if (normN >= 2400) {   // 150 ms at 16 kHz: enough to size a gain, short enough to settle inside a take
+    const rmsAll = Math.sqrt(acc / normN);
+    const rmsSpeech = Math.sqrt(normAcc / Math.max(1, normSpeech));
+    normN = 0; normAcc = 0; normSpeech = 0;
+    if (rmsAll > 1e-5) {   // below -100 dBFS is digital silence and says nothing about the floor
+      normWins.push(rmsAll);
+      if (normWins.length > 64) normWins.shift();
+    }
+    const sorted = normWins.slice().sort((a, b) => a - b);
+    const floor = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.1))];
+    if (rmsSpeech > 0.0002) {
+      const want = NORM_TARGET_RMS / rmsSpeech;
+      const allowed = floor > 0 ? NORM_FLOOR_BOUND / floor : NORM_SANITY_GAIN;
+      let g = Math.min(want, allowed, NORM_SANITY_GAIN);
+      let stopped = want > allowed ? 'noise-floor' : 'target';
+      if (want > NORM_SANITY_GAIN && allowed >= NORM_SANITY_GAIN) stopped = 'sanity';
+      normGain = 0.5 * normGain + 0.5 * g;   // smoothed, so one loud syllable cannot swing the take
+      window.__vaniNorm = {
+        gain_db: Math.round(200 * Math.log10(normGain)) / 10,
+        target_rms: NORM_TARGET_RMS, floor_bound: NORM_FLOOR_BOUND, floor_bound_db: NORM_FLOOR_BOUND_DB,
+        floor_db: floor > 0 ? Math.round(200 * Math.log10(floor)) / 10 : null,
+        allowed_db: Math.round(200 * Math.log10(allowed)) / 10,
+        stopped: stopped,
+      };
+    }
+  }
+  if (normGain !== 1) {
+    for (let i = 0; i < buf.length; i++) { const v = buf[i] * normGain; buf[i] = v > 1 ? 1 : v < -1 ? -1 : v; }
+  }
+}
+
+/* ---- RETRY ON TRUNCATION (2026-12-18) ----
+   THE MEASUREMENT THIS IMPLEMENTS (docs/STATE.md, the two sections above this date): on twelve
+   band-limited clips the shipped path scores 73 errors of 266 words (27.4%) and the same audio with the
+   ingest normaliser above scores 42 of 266 (15.8%) - but five of the twelve get WORSE with it on
+   (1548 0->1, 1549 1->2, 1526 2->5, 1550 3->5, 1596 5->6), so it cannot simply be the default.
+   Words per second of audio separates the failure from the pass: 1573, whose decode lost 23 of 31
+   words, sits at 0.66 words/s; the next lowest baseline in the corpus is 1.01 and every other clip is
+   1.20 or above. So: run as shipped, and only when the transcript is too sparse for its own audio, run
+   THE SAME AUDIO through the same engine once more with the normaliser and keep the second transcript.
+   A clip that transcribed fully never pays the second decode and cannot be made worse.
+
+   WHAT THIS CANNOT CATCH, stated here so the limit travels with the code: a take that emitted the right
+   NUMBER of words and got them wrong is garbling, not truncation, and no word-rate floor sees it -
+   corpus clip 1620 emitted 38 words for a 35-word reference and got 17 wrong, and it is out of reach.
+   Nor does it see moderate loss on fast speech: the corpus's reference rates span 1.01 to 2.55 words/s,
+   so a fast talker who lost half their words lands near 1.2 and never fires. What this catches is
+   SEVERE LOSS ON SLOW SPEECH. The floor is a decision from that table, not a tuning knob. */
+/* Words per second of DETECTED SPEECH. The eight-clip table: 1573 0.92 (the take that lost 24 of 31
+   words), then 1528 1.64, 1593 1.83, 1549 2.14, 1633 2.28, 1526 2.32, 1548 3.00, 1596 3.51. A floor at
+   1.2 fires on the failing clip and on none of the others, and unlike the old audio-duration floor it
+   cannot be tripped by silence: 1549 with 12 s appended reads 2.14 either way. */
+const RETRY_FLOOR_WPS = 1.2;
+/* The normaliser's own switch, read at module level so the retry can see it: `ingestNorm` below is
+   declared inside startCapture and a retry that read it from outside threw a ReferenceError that left
+   the take unsaved (found 2026-12-18 by the first retry run: __VANI_RETRY showed fired:false with
+   words/s 0.64 against a floor of 0.85, which is the gate saying it never got to the gate). */
+const INGEST_NORM_ON = /[?&]ingestnorm=1/.test(location.search);
+/* ?retry=0 turns the retry off. It exists so the retry's own effect can be measured against the same
+   build with it absent - and so a measurement of the FIRST pass is not contaminated by a second one
+   appending to the same diagnostic traces. */
+const RETRY_ON = !/[?&]retry=0/.test(location.search);
+const wordsOf = (s) => (s || '').trim().split(/\s+/).filter(Boolean).length;
+/* The normaliser applied to a whole buffer the way the live take applies it: sized on 150 ms windows,
+   which is the window applyIngestNorm uses, then the state is put back so a measurement of the take's
+   own gain is not disturbed by this copy of it. */
+function normaliseForRetry(audio) {
+  const saved = { gain: normGain, n: normN, speech: normSpeech, acc: normAcc, wins: normWins.slice() };
+  resetIngestNorm();
+  const out = new Float32Array(audio.length);
+  const step = 2400;
+  for (let i = 0; i < audio.length; i += step) {
+    const part = audio.slice(i, Math.min(audio.length, i + step));
+    applyIngestNorm(part);
+    out.set(part, i);
+  }
+  const info = window.__vaniNorm || {};
+  normGain = saved.gain; normN = saved.n; normSpeech = saved.speech; normAcc = saved.acc; normWins = saved.wins;
+  return { audio: out, gainDb: info.gain_db || 0, stopped: info.stopped || 'none' };
+}
+let retrySeq = 0, retryWait = null;
+/* Ask the engine for a second pass over this audio. It resolves with the text, or with '' plus the
+   reason - a retry that returns nothing must leave the first transcript alone, never empty it. */
+function requestRetry(audio, ms) {
+  return new Promise((resolve) => {
+    const id = ++retrySeq;
+    let settled = false;
+    const finish = (text, err) => {
+      if (settled) return;
+      settled = true;
+      if (retryWait && retryWait.id === id) retryWait = null;
+      clearTimeout(timer);
+      resolve({ text: text || '', err: err || null });
+    };
+    const timer = setTimeout(() => finish('', 'timeout'), ms);
+    retryWait = { id, finish };
+    try { worker.postMessage({ type: 'retry-normalise', id, buffer: audio.buffer }, [audio.buffer]); }
+    catch (e) { finish('', String((e && e.message) || e)); }
+  });
+}
+/* The take is over: decide whether its transcript is too sparse for its own audio, and if it is, take
+   the second pass before the recording is saved. The recording keeps the ORIGINAL audio either way. */
+async function finishTake(buffer, timing, speechSeconds) {
+  const samples = new Float32Array(buffer);
+  const dur = samples.length / 16000;
+  const takeText = sessionSegments.map(s => s.text).join(' ').trim();
+  const words = wordsOf(takeText);
+  /* THE DENOMINATOR IS DETECTED SPEECH, NOT CLIP LENGTH (2026-12-18). Dividing by clip duration made a
+     PERFECT 21-of-21 transcript read 0.81 words/s and trip a 0.85 floor once 12 s of silence was
+     appended - a false positive on anyone who pauses before speaking or records a note with a gap in it.
+     The worker now reports the speech the VAD found, so the silence is no longer in the divisor. */
+  const speechS = Number(speechSeconds) > 0 ? Number(speechSeconds) : dur;
+  const wps = speechS > 0 ? words / speechS : 0;
+  const info = { fired: false, words, dur: Math.round(dur * 100) / 100, speech_s: Math.round(speechS * 100) / 100,
+                 wps: Math.round(wps * 100) / 100, wps_audio: Math.round((words / Math.max(dur, 0.001)) * 100) / 100,
+                 floor: RETRY_FLOOR_WPS, before: takeText, after: null, done: false };
+  window.__VANI_RETRY = info;
+  /* The engine's own cost for this take, for measurement: the live path's decode milliseconds against the
+     audio it decoded, plus the speech the VAD found. Reported so a decode-cost figure can be quoted per
+     second of audio rather than as a wall-clock impression. */
+  window.__VANI_TIMING = { timing: timing || null, speech_s: speechS, audio_s: Math.round(dur * 100) / 100 };
+  /* A take with no words at all is not this path's case: silence and a decode that produced nothing are
+     indistinguishable from here, and the no-transcript path already owns that message. */
+  if (!RETRY_ON || INGEST_NORM_ON || words < 1 || !(wps < RETRY_FLOOR_WPS)) { info.done = true; return onCaptureDone(buffer, timing); }
+  info.fired = true;
+  toast('That recording came back short — trying it once more at a higher level.');
+  armDecodeWatch('Finishing that recording', dur);
+  const norm = normaliseForRetry(samples);
+  info.gain_db = norm.gainDb; info.stopped = norm.stopped;
+  const t0 = performance.now();
+  const r = await requestRetry(norm.audio, 45000);
+  info.ms = Math.round(performance.now() - t0);
+  info.error = r.err;
+  clearDecodeWatch();
+  const after = (r.text || '').trim();
+  info.after = after;
+  if (after) {
+    const prefix = transcript.text.slice(0, Math.min(transcript.text.length, captureTextBefore.length)).replace(/\s+$/, '');
+    const t = postProcess(after);
+    transcript.text = prefix ? prefix + ' ' + t : t;
+    renderTranscript();
+    sessionSegments.length = 0;
+    sessionSegments.push({ text: after, t: Math.round(dur * 100) / 100, segId: 'retry' });
+    info.after_words = wordsOf(after);
+    VaniDiag.warn('take retried at a higher level', { before_words: words, after_words: info.after_words, wps: info.wps, gain_db: info.gain_db });
+  } else {
+    VaniDiag.warn('retry produced nothing; kept the first transcript', { words, wps: info.wps, err: r.err });
+  }
+  info.done = true;
+  return onCaptureDone(buffer, timing);
+}
+
 let captureStartedAt = 0, captureTextBefore = '';
 async function startCapture() {
   if (!engineReady || capturing) return;
   captureStartedAt = Date.now();
   captureTextBefore = transcriptText();
+  /* HELD 2026-12-18 (main): per-take timestamp boundaries in the transcript view are a new visual
+     behaviour and ship as a patch, not in this deploy. takeMarks stays empty, so renderTranscript takes
+     its plain path and Copy/Share carry the prose only. */
+  if (false && captureTextBefore.trim()) {
+    takeMarks.push({ at: captureTextBefore.replace(/\s+$/, '').length, label: takeMarkLabel(new Date()) });
+    renderTranscript();
+  }
   latency._tapAt = performance.now();
   latency._firstPartialSeen = false;
   latency._firstFinalSeen = false;
@@ -632,7 +943,15 @@ async function startCapture() {
      clip's amplitude changed the captured level by 1.5 dB instead of 6 (AGC), the captured segment sat at
      full scale with samples clipped, and its correlation with the source was 0.35. Flagged rather than
      shipped so the same build measures both. */
-  const micRaw = /[?&]micraw=1/.test(location.search);
+  /* ?ingestnorm=1 asks for the processing OFF and does the levelling here instead, which is the product
+     shape the measurement points to: raw signal, one gain, no gate and no spectral reshaping. */
+  const ingestNorm = /[?&]ingestnorm=1/.test(location.search);
+  if (ingestNorm) resetIngestNorm();
+  /* ?keepproc=1 keeps the browser's voice processing and applies the ingest gain on top of it, which
+     separates "the level matters" from "the platform's reshaping hurts": the 1605/1595 regressions happen at
+     identical segment boundaries, so the substitution of raw-for-processed audio is the remaining suspect. */
+  const keepProc = /[?&]keepproc=1/.test(location.search);
+  const micRaw = /[?&]micraw=1/.test(location.search) || (ingestNorm && !keepProc);
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({ audio: micRaw
       ? { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false }
@@ -652,15 +971,259 @@ async function startCapture() {
   setTakeState(true);
   sessionSegments = [];
   els.micBtn.classList.add('active');
-  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  /* ?ctxrate=16000 asks the PLATFORM for the model's native rate instead of receiving the device
+     rate and decimating by picking every ratio-th sample. Measured 2026-12-17: the pick folds content
+     into the speech band (a 12 kHz tone with no energy below 4 kHz arrives carrying 19% of its energy
+     in the 1-4 kHz band) and its phase depends on the chunk boundary. A platform resample removes
+     both by construction if Chrome honours the rate. Knob until measured; absent = shipped behaviour. */
+  const ctxRateReq = (() => { try { const v = Number(new URLSearchParams(location.search).get('ctxrate')); return Number.isFinite(v) && v >= 8000 ? v : 0; } catch (e) { return 0; } })();
+  audioCtx = ctxRateReq ? new (window.AudioContext || window.webkitAudioContext)({ sampleRate: ctxRateReq })
+                        : new (window.AudioContext || window.webkitAudioContext)();
   const srcRate = audioCtx.sampleRate;
+  /* Exposed for measurement: the capture rate decides the downsample ratio, and a device that
+     negotiates 48 kHz instead of 44.1 kHz changes both the chunk length and its content. */
+  try { self.__VANI_SRC_RATE = srcRate; } catch (e) {}
   const src = audioCtx.createMediaStreamSource(mediaStream);
   const ratio = srcRate / 16000;
+  /* Measurement (2026-12-17): keep the RAW device-rate chunks and the decimated stream side by side,
+     so the aliasing introduced by nearest-neighbour decimation can be measured against the audio it
+     was made from. Bounded so it cannot grow without limit. */
+  self.__VANI_RAW = self.__VANI_RAW || [];
+  self.__VANI_DEC = self.__VANI_DEC || [];
+  /* ?resample=sinc replaces the nearest-neighbour pick with a windowed-sinc resample that carries a
+     fractional read position across chunks. Measured 2026-12-17: the pick folds content into the
+     speech band (a 12 kHz tone arrives with 19% of its energy at 1-4 kHz) and its phase depends on
+     the chunk boundary; a filtered resample removes both by construction. Knob until measured. */
+  /* NOT THE DEFAULT YET (2026-12-17, reverted the same hour it was flipped). The resampler removes a
+     real defect - the pick folds a 12 kHz tone to 4 kHz at full amplitude (decimated RMS 0.232137
+     against a raw 0.232135) and the resampler removes it (0.000201, about -61 dB) - but its effect on
+     the caption is not better and may be worse: 1548 published 3 of 6 takes with the resampler across
+     two batches against 3 of 4 with the pick, while 1510 published 3 of 3. Six takes cannot settle it,
+     and the fold only bites audio this corpus cannot produce, so the shipped default stays the path
+     that is measured better on the material there is. ?resample=sinc opts in. */
+  const RESAMPLE_SINC = (() => { try { return new URLSearchParams(location.search).get('resample') === 'sinc'; } catch (e) { return false; } })();
+  /* ?resample=sincfix: the same resampler, but its output is forced to the PICK's per-chunk length so the
+     chunk length is identical to shipped behaviour. Main's hypothesis (2026-12-17): chunk0 came back 738
+     samples against the pick's 743, and if the consumer is sensitive to chunk boundaries then a changed
+     length shifts every later boundary, which would make the publishing difference a chunking artefact
+     rather than a quality difference. A FIFO emits exactly floor(chunk.length/ratio) samples per chunk and
+     zero-pads only if the resampler has not produced that many yet (it lags by its lookahead, about 5
+     samples on the first chunk). Content is resampled; length is the pick's. */
+  const RESAMPLE_SINCFIX = (() => { try { return new URLSearchParams(location.search).get('resample') === 'sincfix'; } catch (e) { return false; } })();
+  /* ?sincH=<taps per side> lengthens the kernel. The kernel is the whole story: at 44.1 kHz a 32-tap
+     Hann-windowed sinc (H=16) cannot make an 8 kHz transition, so its roll-off starts near 2 kHz and
+     reaches -6 dB at 4 kHz, which is the band "thousands of" loses its consonants in. Measured on the
+     ported kernel, H=64 at the same 8 kHz cutoff is flat to 3.5 kHz within 0.14 dB and still rejects by
+     5 kHz. Default stays 16 until takes say otherwise. */
+  const SINC_H = (() => { try { const v = Number(new URLSearchParams(location.search).get('sincH')); return Number.isFinite(v) && v >= 4 && v <= 512 ? v : 16; } catch (e) { return 16; } })();
+  let rbuf = new Float32Array(0), rpos = 0;
+  function sincPush(chunk, ratio) {
+    const nb = new Float32Array(rbuf.length + chunk.length);
+    nb.set(rbuf); nb.set(chunk, rbuf.length); rbuf = nb;
+    const H = SINC_H, cut = 0.5 / ratio, out = [];
+    while (rpos + H < rbuf.length) {
+      const i0 = Math.floor(rpos), frac = rpos - i0;
+      let acc = 0, wsum = 0;
+      /* The tap set cannot be mirror-symmetric about a fractional centre: for frac=0.1 the taps sit at
+         ... 14.9, 15.9 and -15.1, so the mirror of -15.1 is +15.1, which is not a tap. Measured
+         2026-12-17: the worst mirror error is 0.1813 at frac 0.1 and 0.9 for H=16 AND H=64, and
+         widening the window to H+1 does not change it, because the asymmetry is one tap of the sinc
+         at the support edge and its weight is set by the sinc, not by the window. So a per-tap mirror
+         check can never pass except at frac 0 and 0.5, and the right test for a fractional-delay
+         kernel is the phase of its own response: linear, with slope equal to the fractional delay. */
+      for (let k = -H + 1; k <= H; k++) {
+        const idx = i0 + k;
+        if (idx < 0 || idx >= rbuf.length) continue;
+        const t = k - frac;
+        const x = t * cut;
+        const sinc = x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
+        const win = 0.5 + 0.5 * Math.cos(Math.PI * t / H);
+        const h = sinc * win * cut;
+        acc += rbuf[idx] * h; wsum += h;
+      }
+      out.push(wsum ? acc / wsum : 0);
+      rpos += ratio;
+    }
+    const drop = Math.max(0, Math.floor(rpos) - H);
+    if (drop > 0) { rbuf = rbuf.slice(drop); rpos -= drop; }
+    return new Float32Array(out);
+  }
+  let sFifo = new Float32Array(0);
+  function sincFixed(chunk, ratio) {
+    const o = sincPush(chunk, ratio);
+    const nb = new Float32Array(sFifo.length + o.length);
+    nb.set(sFifo); nb.set(o, sFifo.length); sFifo = nb;
+    const want = Math.floor(chunk.length / ratio);
+    const take = Math.min(want, sFifo.length);
+    const out2 = new Float32Array(want);
+    out2.set(sFifo.subarray(0, take));
+    sFifo = sFifo.slice(take);
+    if (want > take) self.__VANI_PAD = (self.__VANI_PAD || 0) + (want - take);
+    return out2;
+  }
+  /* ?skipms=<n> drops the first n milliseconds of the captured stream, which is the only lever that shifts the
+     capture phase: pressing later does not move it (measured 2026-12-18 - delays of 0, 20, 40 and 60 ms before
+     the press gave four bit-identical captures, because the fake device starts at capture start). With this,
+     a phase sweep is one parameter instead of an impossible one. Measurement only; absent means no skip. */
+  const SKIP_MS = (() => {
+    try {
+      /* A window variable wins over the query parameter so one page can sweep the phase: a reload would
+         reload the model, and the model load is what makes a take cost twenty seconds. */
+      const w = Number(window.__VANI_SKIP_MS);
+      if (Number.isFinite(w) && w >= 0 && w <= 500) return w;
+      const v = Number(new URLSearchParams(location.search).get('skipms'));
+      return Number.isFinite(v) && v >= 0 && v <= 500 ? v : 0;
+    } catch (e) { return 0; }
+  })();
+  /* ?align=1 - ONSET ALIGNMENT AT THE CAPTURE LAYER.
+     The measurement (2026-12-18) is that the transcript is decided by which 441-sample capture block
+     the speech onset falls in: four lead values (14.2, 15.2, 16.2, 17.2 quanta) gave four different
+     transcripts, one to one, while the worklet's first-block length moved freely (720/704/688/672/656)
+     with no effect on the text. 441 samples is 10 ms at 44.1 kHz, the capture block, so the quantum is
+     the grid the stream is cut on, and the onset's position on it is what the decoder sees.
+     This holds the stream head until the onset is visible, then drops the partial quantum so the onset
+     always sits on the grid: the same audio then reaches the decoder at the same offset whatever the
+     capture phase was. Cost: ALIGN_MS of head buffering before the first chunk reaches the engine.
+     Measurement lever, like ?skipms; absent means the shipped path is untouched. */
+  const ALIGN = (() => { try { const v = new URLSearchParams(location.search).get('align'); return v === '1' ? 1 : v === '2' ? 2 : 0; } catch (e) { return 0; } })();
+  /* align=2 is the stronger form: the measurement above shows the transcript moves with how much
+     leading silence reaches the decoder, not with where the onset sits on the grid (align=1 dropped the
+     partial quantum and the two fixtures still split). So align=2 removes the leading silence entirely
+     and inserts a fixed ALIGN_PAD of it, giving every utterance the same head. */
+  /* The pad length is a swept parameter, not a constant: ?padms=<n> sets the silence inserted before the
+     onset, rounded to the capture block grid (441 samples = 10 ms at 44.1 kHz). The question it answers is
+     whether a hallucinated prefix at the head of a take ("HP", "So you can", "1860") survives a given pad. */
+  const ALIGN_PAD = (() => {
+    let ms = 40;
+    try { const v = Number(new URLSearchParams(location.search).get('padms')); if (Number.isFinite(v) && v >= 0 && v <= 2000) ms = v; } catch (e) {}
+    return Math.round(ms / 10) * 441;
+  })();
+  const ALIGN_Q = 441;              // one capture block, 10 ms at 44.1 kHz
+  const ALIGN_MS = 400;             // enough head to contain the onset on every clip measured
+  const ALIGN_TH = 1e-5;            // the threshold the leading-silence measurement used
+  let aBuf = [], aLen = 0, aDone = !ALIGN;
+  const alignHead = () => {
+    const all = new Float32Array(aLen);
+    let o = 0;
+    for (const c of aBuf) { all.set(c, o); o += c.length; }
+    let i0 = 0;
+    while (i0 < all.length && Math.abs(all[i0]) < ALIGN_TH) i0++;
+    self.__VANI_ALIGN = { mode: ALIGN, onset: i0, head: all.length, q: ALIGN_Q, pad: ALIGN_PAD, done: 1 };
+    aBuf = []; aLen = 0; aDone = true;
+    if (ALIGN === 2) {
+      if (i0 >= all.length) return all;              // no onset found in the head: leave it alone
+      const out = new Float32Array(ALIGN_PAD + all.length - i0);
+      out.set(all.subarray(i0), ALIGN_PAD);
+      return out;
+    }
+    const rem = i0 % ALIGN_Q;
+    self.__VANI_ALIGN.rem = rem;
+    return all.subarray(rem);
+  };
+  /* HEAD NORMALISATION (2026-12-18). The measured mechanism: a clip whose first words sit ~50 dB below a
+     loud clip's opening, behind 134 ms of exact digital zeros, gets a plausible clause invented in front of
+     its real first words. Two levers, both on the capture side and both off by default:
+       ?trimzeros=1        drop the leading run of exact zeros before anything else sees the audio
+       ?headgain=<dBFS>    measure the peak of the first HEADMS and apply one constant gain so that peak sits
+                           at <dBFS>; the gain is clamped so the take cannot clip
+     Measurement levers, like ?skipms and ?align: absent means the shipped path is untouched. */
+  const TRIM_ZEROS = (() => { try { return new URLSearchParams(location.search).get('trimzeros') === '1'; } catch (e) { return false; } })();
+  /* ?trimlead=1 trims the exact zeros AND the quiet run before the speech actually starts: the measured
+     mechanism is that a quiet opening gets a clause invented in front of it, and dead air - zeros or a
+     near-floor run - is the part that can be removed without touching the words. No gain: the shipped
+     per-utterance gain estimator does the levelling, and a second gain computed from the head clips the loud
+     part of a clip whose level rises 50 dB (measured 2026-12-18). */
+  const TRIM_LEAD = (() => { try { return new URLSearchParams(location.search).get('trimlead') === '1'; } catch (e) { return false; } })();
+  /* ?trimstart=1 drops dead air until the first window that PERSISTS. Measured 2026-12-18: trimming exact
+     zeros alone stops at an isolated click and leaves 35 ms of zeros behind it, which is why that arm was
+     necessary and not sufficient. This one requires the candidate 10 ms window to be followed by 30 ms of
+     continued energy, so a click cannot pass for speech. The threshold is absolute (-80 dBFS), well below the
+     quiet opening words at about -65 dBFS, so it cannot cut into them the way a peak-relative trim did. */
+  const TRIM_START = (() => { try { return new URLSearchParams(location.search).get('trimstart') === '1'; } catch (e) { return false; } })();
+  const HEAD_DB = (() => { try { const v = Number(new URLSearchParams(location.search).get('headgain')); return Number.isFinite(v) && v < 0 && v >= -40 ? v : null; } catch (e) { return null; } })();
+  const HEAD_MS = 400;
+  let hBuf = [], hLen = 0, hDone = !(TRIM_ZEROS || TRIM_LEAD || TRIM_START || HEAD_DB !== null), hGain = 1;
+  const flushHead = () => {
+    let all = new Float32Array(hLen);
+    let o = 0;
+    for (const c of hBuf) { all.set(c, o); o += c.length; }
+    let dropped = 0;
+    if (TRIM_ZEROS || TRIM_LEAD) {
+      let i = 0;
+      while (i < all.length && all[i] === 0) i++;
+      dropped = i; all = all.subarray(i);
+    }
+    if (TRIM_START && all.length) {
+      const win = Math.round(0.01 * srcRate), thr = 1e-4;
+      const rms = (i, n) => { let a = 0; for (let k = 0; k < n; k++) a += all[i + k] * all[i + k]; return Math.sqrt(a / n); };
+      let start = -1;
+      for (let i = 0; i + win * 4 <= all.length; i += win) {
+        if (rms(i, win) > thr && rms(i + win, win * 3) > thr) { start = Math.max(0, i - win); break; }
+      }
+      if (start > 0) { dropped += start; all = all.subarray(start); }
+    }
+    if (TRIM_LEAD && all.length) {
+      /* the first 10 ms window whose RMS clears 6% of the head's own peak (or an absolute floor) is taken as
+         the start of speech; everything before it is dead air and is dropped, with 10 ms of safety kept */
+      let pk = 0;
+      for (let i = 0; i < all.length; i++) { const a = all[i] < 0 ? -all[i] : all[i]; if (a > pk) pk = a; }
+      const thr = Math.max(pk * 0.06, 1e-4);
+      const win = Math.round(0.01 * srcRate);
+      let start = -1;
+      for (let i = 0; i + win <= all.length; i += win) {
+        let acc = 0;
+        for (let k = 0; k < win; k++) acc += all[i + k] * all[i + k];
+        if (Math.sqrt(acc / win) > thr) { start = Math.max(0, i - win); break; }
+      }
+      if (start > 0) { dropped += start; all = all.subarray(start); }
+    }
+    if (HEAD_DB !== null && all.length) {
+      let pk = 0;
+      for (let i = 0; i < all.length; i++) { const a = all[i] < 0 ? -all[i] : all[i]; if (a > pk) pk = a; }
+      const target = Math.pow(10, HEAD_DB / 20);
+      hGain = pk > 0 ? Math.min(64, target / pk) : 1;
+    }
+    try { self.__VANI_HEAD = { dropped, gain: Math.round(hGain * 1000) / 1000, head_len: hLen, target_db: HEAD_DB }; } catch (e) {}
+    hBuf = []; hLen = 0; hDone = true;
+    const out = new Float32Array(all.length);
+    for (let i = 0; i < all.length; i++) { const v = all[i] * hGain; out[i] = v > 1 ? 1 : v < -1 ? -1 : v; }
+    return out;
+  };
+  let skipLeft = Math.round(SKIP_MS * srcRate / 1000);
   const handleChunk = (chunk) => {
     if (!capturing) return;
+    if (skipLeft > 0 && chunk && chunk.length) {
+      const d = Math.min(skipLeft, chunk.length);
+      skipLeft -= d;
+      chunk = chunk.subarray(d);
+      if (!chunk.length) return;
+    }
+    if (chunk && chunk.__diag) { self.__VANI_BLOCK = chunk.block; return; }
+    if (!aDone) {
+      aBuf.push(Float32Array.from(chunk)); aLen += chunk.length;
+      if (aLen < Math.round(ALIGN_MS * srcRate / 1000)) return;
+      chunk = alignHead();
+    }
+    if (!hDone) {
+      hBuf.push(Float32Array.from(chunk)); hLen += chunk.length;
+      if (hLen < Math.round(HEAD_MS * srcRate / 1000)) return;
+      chunk = flushHead();
+    } else if (hGain !== 1) {
+      const g = new Float32Array(chunk.length);
+      for (let i = 0; i < chunk.length; i++) { const v = chunk[i] * hGain; g[i] = v > 1 ? 1 : v < -1 ? -1 : v; }
+      chunk = g;
+    }
+    try {
+      if (self.__VANI_RAW.length < 260) self.__VANI_RAW.push(Float32Array.from(chunk));
+    } catch (e) {}
     // downsample to 16k here (linear interp is plenty for speech)
-    const out = new Float32Array(Math.floor(chunk.length / ratio));
-    for (let i = 0; i < out.length; i++) out[i] = chunk[Math.floor(i * ratio)];
+    let out;
+    if (RESAMPLE_SINC) out = sincPush(chunk, ratio);
+    else if (RESAMPLE_SINCFIX) out = sincFixed(chunk, ratio);
+    else { out = new Float32Array(Math.floor(chunk.length / ratio));
+      for (let i = 0; i < out.length; i++) out[i] = chunk[Math.floor(i * ratio)]; }
+    if (ingestNorm) applyIngestNorm(out);
+    try { if (self.__VANI_DEC.length < 4000) self.__VANI_DEC.push(Float32Array.from(out)); } catch (e) {}
     worker.postMessage({ type: 'live-chunk', buffer: out.buffer }, [out.buffer]);
     let peak = 0;
     for (let i = 0; i < chunk.length; i += 8) peak = Math.max(peak, Math.abs(chunk[i]));
@@ -668,7 +1231,12 @@ async function startCapture() {
   };
   try {
     await audioCtx.audioWorklet.addModule((self.VANI_CFG && self.VANI_CFG.worklet) || 'js/capture-worklet.js');
-    workletNode = new AudioWorkletNode(audioCtx, 'vani-capture');
+    const blockReq = (() => { try { const v = Number(new URLSearchParams(location.search).get('ctxblock')); return Number.isFinite(v) && v >= 128 ? v : 0; } catch (e) { return 0; } })();
+    /* Two numbers, so a knob that does not take is answerable in one run: what the page PARSED from
+       the query string and what it PASSED into processorOptions. The processor reports what it
+       RECEIVED. A mismatch between the three names the loss (2026-12-17). */
+    try { self.__VANI_BLOCK_REQ = { raw: new URLSearchParams(location.search).get('ctxblock'), parsed: blockReq, passed: !!blockReq }; } catch (e) {}
+    workletNode = new AudioWorkletNode(audioCtx, 'vani-capture', blockReq ? { processorOptions: { block: blockReq } } : undefined);
     workletNode.port.onmessage = (ev) => handleChunk(ev.data);
     src.connect(workletNode);
   } catch (e) {
@@ -705,6 +1273,7 @@ function stopCapture() {
   }
 }
 
+els.editor.addEventListener('input', syncFromEditor);
 els.micBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); startCapture(); });
 ['pointerup', 'pointercancel'].forEach(ev =>
   els.micBtn.addEventListener(ev, () => stopCapture()));
@@ -750,6 +1319,7 @@ async function onCaptureDone(wavBuffer16k, timing) {
 
 /* ---- editor actions ---- */
 els.copyBtn.addEventListener('click', async () => {
+  syncFromEditor();
   await navigator.clipboard.writeText(transcriptText());
   toast('Copied');
 });
@@ -771,7 +1341,7 @@ function syncDockActions() {
   const has = transcript.text.trim().length > 0;
   [els.copyBtn, els.shareBtn, els.clearBtn].forEach(b => b.classList.toggle('hidden', !has));
 }
-els.clearBtn.addEventListener('click', () => { transcript.text = ''; els.editor.textContent = ''; els.partial.textContent = ''; refineSpans.clear(); engineText = ''; renderCorrectionHints(); syncDockActions(); });
+els.clearBtn.addEventListener('click', () => { transcript.text = ''; takeMarks = []; els.editor.textContent = ''; els.partial.textContent = ''; refineSpans.clear(); engineText = ''; renderCorrectionHints(); syncDockActions(); });
 
 /* ---- learn from an edit ----
    The dictionary only ever learns what a person types into it, so the corrections people
