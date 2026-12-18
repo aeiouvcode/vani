@@ -3797,7 +3797,7 @@ function liveFeed(chunk) {
     }
     vadWinCount++;
     const detected = vad.isDetected();
-    if (detected) { detectedSamples += win.length; vadSilenceRun = 0; } else vadSilenceRun++;
+    if (detected) { detectedSamples += win.length; vadSilenceRun = 0; vadSpeechEndSamples = captureLen; } else vadSilenceRun++;
     /* Measurement only: the VAD's own decision and the window's peak, per 32 ms window, so a segmenter
        that goes deaf after a loud passage can be seen doing it instead of inferred from the segment
        list. 2026-12-16: on a clip with a loud passage the VAD emitted nothing for 9.3 s afterwards. */
@@ -3969,6 +3969,18 @@ function liveFeed(chunk) {
 const liveSegRows = [];
 const PREROLL_SAMPLES = Math.round(HARNESS.preroll * 16000);
 let lastSegEnd = NaN;   // absolute sample index where the previous segment ended
+/* TRUNCATION DETECTOR (2026-12-18, main's order). The retry gate divides words by DETECTED speech, so a
+   decode that stops while the VAD keeps detecting reads as a normal or high rate and is invisible to it -
+   measured on clip 1629, truncated at 1.23 words per detected speech second against a 1.2 floor. The signal
+   that names the failure instead of inferring it is positional: the audio position the last decoded segment
+   reached, against the position the VAD last detected speech at. A decode that ends materially before the
+   speech does has stopped early, whatever its word rate says. Both are in samples, from the same counter. */
+let vadSpeechEndSamples = 0;
+/* COVERAGE, NOT ENDPOINTS (2026-12-18, main's order). The endpoint detector can only see loss at the tail -
+   clip 1551 lost 9 of 19 words with a 0.99 s positional shortfall because its loss was mid-take. Coverage is
+   the whole-set property instead: the share of the VAD's detected speech that the decoded segments actually
+   span, wherever they fall. Every segment's [start,end) is kept here so the page can compute it. */
+let segSpans = [];
 /* Copy a range of the captured audio by absolute sample index. captureChunks holds the whole
    session, so this is what lets a segment be prefixed with the audio that preceded its onset. */
 function captureRange(from, len) {
@@ -4404,6 +4416,7 @@ function finishSegment(samples, startIdx) {
   if (HARNESS.livedump) liveSegRows.push({i: mySeg, len_s: Math.round(pcm.length) / 16000, seg_s: Math.round(samples.length) / 16000, preroll_s: Math.round((pcm.length - samples.length)) / 16000, start_s: Number.isFinite(startIdx) ? Math.round(startIdx) / 16000 : null, close: segCloseReason, sil_wins: segCloseSilWins, body_db: bodyDb, tail_db: tailDb, tail_pk_db: tailPkDb, text: text || null, dropped: text ? null : 'decoded to nothing'});
   if (!text) return;
   lastSegEnd = Number.isFinite(startIdx) ? Math.floor(startIdx) + samples.length : NaN;
+  try { segSpans.push([Math.floor(Number.isFinite(startIdx) ? startIdx : 0), Math.floor((Number.isFinite(startIdx) ? startIdx : 0) + samples.length)]); } catch (e) {}
   const segId = ++segSeq;
   liveProduced = true;
   finalSeen = true;
@@ -4709,7 +4722,7 @@ const __handler = async (ev) => {
           if (vad) vad.reset();
           inSpeech = false; speechLen = 0; livePending = []; livePendingLen = 0;
           captureChunks = []; captureLen = 0; liveTiming = { decodeMs: 0, audioMs: 0 };
-          lastSegEnd = NaN; segGuardFires = 0; liveVadPeak = 0;
+          lastSegEnd = NaN; segGuardFires = 0; liveVadPeak = 0; vadSpeechEndSamples = 0; segSpans = [];
           previewPrefix = ''; previewPrefixLen = 0; previewShownWords = []; previewPrevFresh = [];
           retryCollect = { texts: [] };
           const RETRY_CH = 1024;
@@ -4778,7 +4791,16 @@ const __handler = async (ev) => {
           } catch (e) { sessionRefined = null; }
           if (sessionRefined) post('session-refined', { text: sessionRefined, audio_s: Math.round(audio.length / 160) / 100, source: 'offline' });
           post('work', { decode_calls: WORK.decodeCalls, decoded_audio_s: Math.round(WORK.decodedSamples) / 16000, tokens: WORK.tokens, heap_mb: (asrModule && asrModule.HEAPU8) ? Math.round(asrModule.HEAPU8.length / 1048576 * 10) / 10 : null, ...memProbe(), heap_keys: asrModule ? Object.keys(asrModule).filter(k => /heap|memory/i.test(k)).join(',') : null });
-        post('live-stopped', { buffer: audio.buffer, timing, speech_s: Math.round(detectedSamples / 160) / 100 }, [audio.buffer]);
+        post('live-stopped', { buffer: audio.buffer, timing, speech_s: Math.round(detectedSamples / 160) / 100,
+          decode_end_s: Math.round(lastSegEnd / 160) / 100, speech_end_s: Math.round(vadSpeechEndSamples / 160) / 100,
+          short_by_s: Math.round(Math.max(0, vadSpeechEndSamples - (Number.isFinite(lastSegEnd) ? lastSegEnd : 0)) / 160) / 100,
+          seg_spans: segSpans.slice(), speech_samples: detectedSamples, vad_speech_end_samples: vadSpeechEndSamples,
+          /* The VAD's detected runs, merged: [[from,to],...] in samples. Coverage and the largest hole are
+             both computed from these and from seg_spans, in the page, so the numbers travel with the take. */
+          vad_runs: (() => { const runs = []; let start = -1, idx = 0;
+            for (const row of (self.__VANI_VAD || [])) { const d = row && row[1]; const pos = idx * 512;
+              if (d && start < 0) start = pos; if (!d && start >= 0) { runs.push([start, pos]); start = -1; } idx++; }
+            if (start >= 0) runs.push([start, idx * 512]); return runs; })() }, [audio.buffer]);
           break;
         }
         liveIntent = false;
@@ -4920,7 +4942,16 @@ const __handler = async (ev) => {
           });
         }
         post('work', { decode_calls: WORK.decodeCalls, decoded_audio_s: Math.round(WORK.decodedSamples) / 16000, tokens: WORK.tokens, heap_mb: (asrModule && asrModule.HEAPU8) ? Math.round(asrModule.HEAPU8.length / 1048576 * 10) / 10 : null, ...memProbe(), heap_keys: asrModule ? Object.keys(asrModule).filter(k => /heap|memory/i.test(k)).join(',') : null });
-        post('live-stopped', { buffer: audio.buffer, timing, speech_s: Math.round(detectedSamples / 160) / 100 }, [audio.buffer]);
+        post('live-stopped', { buffer: audio.buffer, timing, speech_s: Math.round(detectedSamples / 160) / 100,
+          decode_end_s: Math.round(lastSegEnd / 160) / 100, speech_end_s: Math.round(vadSpeechEndSamples / 160) / 100,
+          short_by_s: Math.round(Math.max(0, vadSpeechEndSamples - (Number.isFinite(lastSegEnd) ? lastSegEnd : 0)) / 160) / 100,
+          seg_spans: segSpans.slice(), speech_samples: detectedSamples, vad_speech_end_samples: vadSpeechEndSamples,
+          /* The VAD's detected runs, merged: [[from,to],...] in samples. Coverage and the largest hole are
+             both computed from these and from seg_spans, in the page, so the numbers travel with the take. */
+          vad_runs: (() => { const runs = []; let start = -1, idx = 0;
+            for (const row of (self.__VANI_VAD || [])) { const d = row && row[1]; const pos = idx * 512;
+              if (d && start < 0) start = pos; if (!d && start >= 0) { runs.push([start, pos]); start = -1; } idx++; }
+            if (start >= 0) runs.push([start, idx * 512]); return runs; })() }, [audio.buffer]);
         pumpRefine();  // mic is off: base verifies the drafts now
         scheduleDenoiseWarm();
         break;

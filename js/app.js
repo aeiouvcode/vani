@@ -338,7 +338,7 @@ function wireWorkerMessages() {
         setTakeState(false);
         els.micBtn.classList.remove('active');
         els.levelFill.style.width = '0%';
-        finishTake(m.buffer, m.timing, m.speech_s);
+        finishTake(m.buffer, m.timing, m.speech_s, {seg_spans: m.seg_spans || [], vad_runs: m.vad_runs || [], session: SESSION_TAG});
         break;
       }
       case 'live-segs': {
@@ -819,6 +819,26 @@ function applyIngestNorm(buf) {
    1.2 fires on the failing clip and on none of the others, and unlike the old audio-duration floor it
    cannot be tripped by silence: 1549 with 12 s appended reads 2.14 either way. */
 const RETRY_FLOOR_WPS = 1.2;
+/* COVERAGE TRIGGER (2026-12-18, main's decision). The rate gate divides words by DETECTED speech, so a decode
+   that stops while the VAD keeps detecting reads as a normal rate - clip 1629 at 1.23 words/s against a 1.2
+   floor. Coverage is the whole-set property instead: the share of the VAD's detected speech the decoded
+   segments span, wherever the loss falls. Measured on the existing 25 clips, one take per clip per session:
+   clean takes cover 0.506 or more, truncated ones 0.307 or less (1573 0.019, 1531 0.059, 1551 0.142, 1578
+   0.153, 1629 0.307). THE FLOOR IS THE MIDPOINT OF THAT BAND, AND THE BAND IS 25 TAKES WIDE: the uncertainty
+   is the corpus, not the method. */
+const COVERAGE_FLOOR = 0.41;
+/* Session identity (2026-12-18): every flag carries the session it was measured in, so a rate can always be
+   reported with its distinct-session count. The rig sets ?session= per browser process. */
+const SESSION_TAG = (() => { try { return new URLSearchParams(location.search).get('session') || 'local'; } catch (e) { return 'local'; } })();
+function coverageOf(det) {
+  try {
+    const spans = (det && det.seg_spans) || [], runs = (det && det.vad_runs) || [];
+    if (!spans.length || !runs.length) return null;
+    const seg = spans.reduce((a, [x, y]) => a + Math.max(0, y - x), 0);
+    const vad = runs.reduce((a, [x, y]) => a + Math.max(0, y - x), 0);
+    return vad > 0 ? seg / vad : null;
+  } catch (e) { return null; }
+}
 /* The normaliser's own switch, read at module level so the retry can see it: `ingestNorm` below is
    declared inside startCapture and a retry that read it from outside threw a ReferenceError that left
    the take unsaved (found 2026-12-18 by the first retry run: __VANI_RETRY showed fired:false with
@@ -875,7 +895,7 @@ function requestRetry(audio, ms) {
 }
 /* The take is over: decide whether its transcript is too sparse for its own audio, and if it is, take
    the second pass before the recording is saved. The recording keeps the ORIGINAL audio either way. */
-async function finishTake(buffer, timing, speechSeconds) {
+async function finishTake(buffer, timing, speechSeconds, det) {
   const samples = new Float32Array(buffer);
   const dur = samples.length / 16000;
   const takeText = sessionSegments.map(s => s.text).join(' ').trim();
@@ -896,8 +916,17 @@ async function finishTake(buffer, timing, speechSeconds) {
   window.__VANI_TIMING = { timing: timing || null, speech_s: speechS, audio_s: Math.round(dur * 100) / 100 };
   /* A take with no words at all is not this path's case: silence and a decode that produced nothing are
      indistinguishable from here, and the no-transcript path already owns that message. */
-  if (!RETRY_ON || INGEST_NORM_ON || words < 1 || !(wps < RETRY_FLOOR_WPS)) { info.done = true; return onCaptureDone(buffer, timing); }
-  if (retriesThisTake >= RETRY_MAX_PER_TAKE) { info.done = true; info.capped = true; return onCaptureDone(buffer, timing); }
+  const coverage = coverageOf(det);
+  info.coverage = coverage === null ? null : Math.round(coverage * 1000) / 1000;
+  info.coverage_floor = COVERAGE_FLOOR;
+  /* Two triggers, either of which asks for the second pass: the rate gate (severe loss on slow speech) and the
+     coverage gate (a decode that spanned too little of the speech, wherever the loss fell). Which one fired
+     travels with the take, so fired-and-fixed can be told from fired-and-same-place. */
+  const rateFired = wps < RETRY_FLOOR_WPS;
+  const coverFired = coverage !== null && coverage < COVERAGE_FLOOR;
+  info.trigger = rateFired ? (coverFired ? 'both' : 'rate') : (coverFired ? 'coverage' : null);
+  if (!RETRY_ON || INGEST_NORM_ON || words < 1 || (!rateFired && !coverFired)) { info.done = true; return onCaptureDone(buffer, timing); }
+  if (retriesThisTake >= RETRY_MAX_PER_TAKE) { info.done = true; info.capped = true; info.outcome = 'capped'; return onCaptureDone(buffer, timing); }
   retriesThisTake++;
   info.fired = true;
   toast('That recording came back short — trying it once more at a higher level.');
@@ -919,6 +948,9 @@ async function finishTake(buffer, timing, speechSeconds) {
     sessionSegments.length = 0;
     sessionSegments.push({ text: after, t: Math.round(dur * 100) / 100, segId: 'retry' });
     info.after_words = wordsOf(after);
+    /* FIRES AND FIXES, or FIRES AND LANDS IN THE SAME PLACE. A retry no better than the first pass has found
+       something a retry cannot cure, which is a finding about the failure mode rather than a flaky take. */
+    info.outcome = info.after_words > words ? 'fixed' : (info.after_words === words ? 'same_words' : 'worse_words');
     VaniDiag.warn('take retried at a higher level', { before_words: words, after_words: info.after_words, wps: info.wps, gain_db: info.gain_db });
   } else {
     VaniDiag.warn('retry produced nothing; kept the first transcript', { words, wps: info.wps, err: r.err });
