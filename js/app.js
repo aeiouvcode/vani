@@ -847,6 +847,13 @@ function normaliseForRetry(audio) {
   return { audio: out, gainDb: info.gain_db || 0, stopped: info.stopped || 'none' };
 }
 let retrySeq = 0, retryWait = null;
+/* THE CAP (main's precondition, 2026-12-18): a take is retried AT MOST ONCE, and a retry that has not
+   answered within 45 s is abandoned. The design already fires once by construction - finishTake decides
+   once per take and then goes to onCaptureDone - but "by construction" is the kind of guarantee that
+   stops holding when the code is re-entered, so it is counted here as well. A gate that can retry without
+   a bound is a latency bug waiting for an unusual clip. */
+const RETRY_MAX_PER_TAKE = 1;
+let retriesThisTake = 0;
 /* Ask the engine for a second pass over this audio. It resolves with the text, or with '' plus the
    reason - a retry that returns nothing must leave the first transcript alone, never empty it. */
 function requestRetry(audio, ms) {
@@ -890,6 +897,8 @@ async function finishTake(buffer, timing, speechSeconds) {
   /* A take with no words at all is not this path's case: silence and a decode that produced nothing are
      indistinguishable from here, and the no-transcript path already owns that message. */
   if (!RETRY_ON || INGEST_NORM_ON || words < 1 || !(wps < RETRY_FLOOR_WPS)) { info.done = true; return onCaptureDone(buffer, timing); }
+  if (retriesThisTake >= RETRY_MAX_PER_TAKE) { info.done = true; info.capped = true; return onCaptureDone(buffer, timing); }
+  retriesThisTake++;
   info.fired = true;
   toast('That recording came back short — trying it once more at a higher level.');
   armDecodeWatch('Finishing that recording', dur);
@@ -922,6 +931,7 @@ let captureStartedAt = 0, captureTextBefore = '';
 async function startCapture() {
   if (!engineReady || capturing) return;
   captureStartedAt = Date.now();
+  retriesThisTake = 0;
   captureTextBefore = transcriptText();
   /* HELD 2026-12-18 (main): per-take timestamp boundaries in the transcript view are a new visual
      behaviour and ship as a patch, not in this deploy. takeMarks stays empty, so renderTranscript takes
